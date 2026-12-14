@@ -59,6 +59,9 @@ iomete:
       token: "{{ env_var('DBT_IOMETE_TOKEN') }}"
       # optional: parallelism for listing relations in a schema (default 100)
       list_relations_threads: 100
+      # optional: Spark settings applied to the dbt session
+      server_side_parameters:
+        spark.sql.shuffle.partitions: "200"
 ```
 
 `list_relations_threads` controls how many relations dbt describes in parallel when it
@@ -66,6 +69,20 @@ lists a schema (via `describe extended`). It is independent of the global `threa
 setting used to build models, so you can keep `threads` low while still listing schemas
 with many tables quickly. It defaults to `100`; lower it if the data plane is under load,
 or omit it entirely to use the default.
+
+`server_side_parameters` applies Spark settings to every dbt session, the same as
+running `SET key=value` at the start of the session.
+
+By default, dbt-iomete sets `spark.sql.thriftServer.incrementalCollect` to `false`, so a
+failing `SELECT` in a hook fails the model. If a macro fetches a very large result with
+`run_query` and hits the `spark.driver.maxResultSize` limit, you can turn it back on.
+A `SELECT` in a hook that fails while running, such as
+`select raise_error('...')`, can then pass silently again.
+
+```yaml
+      server_side_parameters:
+        spark.sql.thriftServer.incrementalCollect: "true"
+```
 
 ### Incremental strategies
 
