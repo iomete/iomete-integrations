@@ -5,6 +5,8 @@
 - Fixed `dbt docs generate` failing with `Catalog <name> does not support views` on catalogs without view support, a regression since 1.8.2.
 - Fixed: a `SELECT` in a pre-hook or post-hook that fails while running, such as `select raise_error('...')`, now fails the model instead of passing silently.
 - `server_side_parameters` in the profile now takes effect. Before, dbt-iomete accepted the setting but never sent it to Spark, so it had no effect. The Spark settings listed there now apply to every dbt session. You can also use it to change dbt-iomete's defaults, such as `spark.sql.thriftServer.incrementalCollect`, which is now `false` by default. A setting Spark does not allow per session, such as `spark.driver.memory`, now makes the connection fail with Spark's error message.
+- Fixed overlapping runs of the same incremental SQL model silently merging each other's data. Each run now stages its changes in its own session temporary view. If two runs write the same table at once, one fails with an Iceberg commit conflict and can be rerun. Python incremental models are not covered by this fix.
+- Fixed dbt unit tests failing to create their temporary view.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.
