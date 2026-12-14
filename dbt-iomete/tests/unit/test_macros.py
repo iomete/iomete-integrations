@@ -640,3 +640,43 @@ class TestTableMaterialization(unittest.TestCase):
 
     def test_existing_view_is_dropped(self):
         self.assertTrue(self._drops_old_relation(is_table=False, is_iceberg=None, table_fields=None))
+
+class TestSnapshotStagingRelation(unittest.TestCase):
+
+    def test_staging_is_an_unqualified_session_temp_view(self):
+        from dbt_common.clients.jinja import get_environment
+        from dbt.adapters.iomete import SparkRelation
+
+        jinja_env = get_environment()
+        jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
+        adapters = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                               extensions=['jinja2.ext.do', ]).get_template('adapters.sql')
+
+        statements = []
+
+        def _raise_return(value):
+            raise _MacroReturn(value)
+
+        def statement(name, **kwargs):
+            statements.append(_squash(kwargs['caller']()))
+            return ''
+
+        template = jinja_env.get_template('materializations/snapshot.sql', globals={
+            'make_temp_relation': _make_temp_relation,
+            'invocation_id': '1a2b3c4d-0000-0000-0000-000000000000',
+            'snapshot_staging_table': lambda strategy, sql, target_relation: 'select 1',
+            'statement': statement,
+            'create_table_as': adapters.module.iomete__create_table_as,
+            'return': _raise_return,
+        })
+        target = SparkRelation.create(database='my_catalog', schema='my_schema', identifier='my_snapshot')
+
+        try:
+            template.module.dbt_macro__iomete_build_snapshot_staging_table(mock.Mock(), 'select 1', target)
+            self.fail('macro did not return a relation')
+        except _MacroReturn as macro_return:
+            staging = macro_return.value
+
+        self.assertEqual(staging.type, 'view')
+        self.assertEqual(statements, ['create or replace temporary view '
+                                      'my_catalog__my_schema__my_snapshot__1a2b3c4d__dbt_tmp as select 1'])

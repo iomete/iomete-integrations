@@ -480,11 +480,14 @@ class TestSparkAdapter(unittest.TestCase):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        staging = adapter.Relation.create(identifier='spark_catalog__analytics__my_model__1a2b3c4d__dbt_tmp')
+        for staging in (
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_model__1a2b3c4d__dbt_tmp'),
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_snapshot__1a2b3c4d__dbt_tmp', type='view'),
+        ):
+            with self.subTest(staging=str(staging)), \
+                    mock.patch.object(adapter, 'execute_macro',
+                                      return_value=[{'col_name': 'id', 'data_type': 'int'}]) as execute_macro:
+                columns = adapter.get_columns_in_relation(staging)
 
-        with mock.patch.object(adapter, 'execute_macro',
-                               return_value=[{'col_name': 'id', 'data_type': 'int'}]) as execute_macro:
-            columns = adapter.get_columns_in_relation(staging)
-
-        execute_macro.assert_called_once_with('describe_temp_view', kwargs={'relation': staging})
-        self.assertEqual([(column.column, column.dtype) for column in columns], [('id', 'int')])
+                execute_macro.assert_called_once_with('describe_temp_view', kwargs={'relation': staging})
+                self.assertEqual([(column.column, column.dtype) for column in columns], [('id', 'int')])

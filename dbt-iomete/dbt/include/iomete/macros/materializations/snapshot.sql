@@ -37,18 +37,12 @@
 
 
 {% macro iomete_build_snapshot_staging_table(strategy, sql, target_relation) %}
-    {% set tmp_identifier = target_relation.identifier ~ '__dbt_tmp' %}
-                                
-    {%- set tmp_relation = api.Relation.create(identifier=tmp_identifier,
-                                                  schema=target_relation.schema,
-                                                  database=target_relation.database,
-                                                  type='view') -%}
+    {%- set tmp_relation = make_temp_relation(target_relation, '__' ~ invocation_id[:8] ~ '__dbt_tmp').incorporate(type='view') -%}
 
     {% set select = snapshot_staging_table(strategy, sql, target_relation) %}
 
-    {# needs to be a non-temp view so that its columns can be ascertained via `describe` #}
     {% call statement('build_snapshot_staging_relation') %}
-        {{ create_view_as(tmp_relation, select) }}
+        {{ create_table_as(True, tmp_relation, select) }}
     {% endcall %}
 
     {% do return(tmp_relation) %}
