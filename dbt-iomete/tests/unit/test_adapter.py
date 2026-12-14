@@ -203,9 +203,7 @@ class TestSparkAdapter(unittest.TestCase):
         with self.assertRaises(DbtRuntimeError):
             self._get_target_http(self.project_cfg, {'list_relations_threads': 0})
 
-    def test_list_relations_skips_relations_that_fail_to_describe(self):
-        # A single relation failing to describe (e.g. a broken view or a table
-        # dropped mid-listing) must not fail the whole schema listing.
+    def _list_relations_with_describe_errors(self, table_names, view_names, describe_errors):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
@@ -216,27 +214,60 @@ class TestSparkAdapter(unittest.TestCase):
 
         def fake_execute_macro(macro_name, kwargs=None):
             if macro_name == 'list_tables':
-                return [
-                    {'tableName': 'good_table', 'isTemporary': False},
-                    {'tableName': 'bad_table', 'isTemporary': False},
-                ]
+                return [{'tableName': name, 'isTemporary': False} for name in table_names + view_names]
             if macro_name == 'list_views':
-                return []
+                return [{'viewName': name, 'isTemporary': False} for name in view_names]
             raise AssertionError(f"unexpected macro {macro_name}")
 
         def fake_build(schema_relation, identifier, rel_type):
-            if identifier == 'bad_table':
-                raise DbtRuntimeError("describe extended failed")
+            if identifier in describe_errors:
+                raise describe_errors[identifier]
             return adapter.Relation.create(
-                schema=schema_relation.schema, identifier=identifier, type=rel_type
+                schema=schema_relation.schema, identifier=identifier, type=rel_type, provider='iceberg'
             )
 
         with mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro), \
                 mock.patch.object(adapter, '_build_relation_with_columns', side_effect=fake_build):
-            relations = adapter.list_relations_without_caching(schema_relation)
+            return {relation.identifier: relation
+                    for relation in adapter.list_relations_without_caching(schema_relation)}
 
-        identifiers = {relation.identifier for relation in relations}
-        self.assertEqual(identifiers, {'good_table'})
+    def test_list_relations_leaves_out_relations_dropped_mid_listing(self):
+        for message in (
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `analytics`.`dropped` cannot be found.",
+            "Table or view not found: analytics.dropped",
+            "org.apache.iceberg.exceptions.NoSuchTableException: Table does not exist: analytics.dropped",
+        ):
+            with self.subTest(message=message):
+                relations = self._list_relations_with_describe_errors(
+                    ['good_table', 'dropped_table'], ['dropped_view'],
+                    {'dropped_table': DbtRuntimeError(message), 'dropped_view': DbtRuntimeError(message)},
+                )
+
+                self.assertEqual(set(relations), {'good_table'})
+
+    def test_list_relations_keeps_relations_that_fail_to_describe(self):
+        with mock.patch('dbt.adapters.iomete.impl.logger') as logger:
+            relations = self._list_relations_with_describe_errors(
+                ['good_table', 'broken_table'], ['broken_view'],
+                {'broken_table': DbtRuntimeError("Connection reset by peer"),
+                 'broken_view': ConnectionError("getaddrinfo failed")},
+            )
+
+        self.assertEqual(set(relations), {'good_table', 'broken_table', 'broken_view'})
+        self.assertEqual(relations['good_table'].provider, 'iceberg')
+
+        table = relations['broken_table']
+        self.assertEqual(table.type, RelationType.Table)
+        self.assertIsNone(table.provider)
+        self.assertIsNone(table.is_iceberg)
+        self.assertIsNone(table.table_fields)
+
+        self.assertEqual(relations['broken_view'].type, RelationType.View)
+
+        warnings = ' '.join(str(call) for call in logger.warning.call_args_list)
+        self.assertIn('broken_table', warnings)
+        self.assertIn('Connection reset by peer', warnings)
+        self.assertIn('broken_view', warnings)
 
     def test_list_relations_returns_empty_for_missing_schema(self):
         # dbt lists schemas it is about to create, so a missing schema must not raise.
@@ -263,6 +294,33 @@ class TestSparkAdapter(unittest.TestCase):
         with mock.patch.object(adapter, 'execute_macro', side_effect=DbtRuntimeError("PERMISSION_DENIED")):
             with self.assertRaises(DbtRuntimeError):
                 adapter.list_relations_without_caching(schema_relation)
+
+    def _catalog_with_failing_describe(self, broken_table_fields):
+        set_invocation_context({})
+        config = self._get_target_http(self.project_cfg)
+        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        good = adapter.Relation.create(schema='analytics', identifier='good_table', type=RelationType.Table,
+                                       table_fields=[])
+        broken = adapter.Relation.create(schema='analytics', identifier='broken_table', type=RelationType.Table,
+                                         table_fields=broken_table_fields)
+
+        def fake_columns_for_catalog(relation):
+            if relation is broken:
+                raise DbtRuntimeError("Connection reset by peer")
+            return [{'table_name': relation.identifier, 'column_name': 'id', 'column_type': 'int'}]
+
+        with mock.patch.object(adapter, 'list_relations', return_value=[broken, good]), \
+                mock.patch.object(adapter, '_get_columns_for_catalog', side_effect=fake_columns_for_catalog):
+            return adapter._get_one_catalog(mock.Mock(database=None), ['analytics'], set())
+
+    def test_catalog_leaves_out_columns_of_relations_that_failed_to_describe_while_listing(self):
+        catalog = self._catalog_with_failing_describe(broken_table_fields=None)
+
+        self.assertEqual([row['table_name'] for row in catalog.rows], ['good_table'])
+
+    def test_catalog_reraises_describe_errors_of_relations_described_while_listing(self):
+        with self.assertRaises(DbtRuntimeError):
+            self._catalog_with_failing_describe(broken_table_fields=[])
 
     def test_list_relations_types_and_providers(self):
         set_invocation_context({})

@@ -14,11 +14,13 @@
 
   -- setup: if the target relation already exists, drop it
   -- in case if the existing and future table is iceberg, we want to do a
-  -- create or replace table instead of dropping, so we don't have the table unavailable
+  -- create or replace table instead of dropping, so we don't have the table unavailable.
+  -- table_fields is none when describe failed while listing; the replace also works if that table is not iceberg
   {%- set raw_file_format = config.get('file_format', default='iceberg') -%}
   {% set is_iceberg_file_format = raw_file_format == 'iceberg' %}
+  {% set old_format_unknown = old_relation and old_relation.is_table and old_relation.table_fields is none %}
 
-  {% if old_relation and not (old_relation.is_iceberg and is_iceberg_file_format) -%}
+  {% if old_relation and not (is_iceberg_file_format and (old_relation.is_iceberg or old_format_unknown)) -%}
     {{ adapter.drop_relation(old_relation) }}
   {%- endif %}
 
