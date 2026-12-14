@@ -1,3 +1,6 @@
+## Unreleased
+- Fixed snapshots failing with `macro 'dbt_macro__create_schema' takes not more than 1 argument(s)` when the target schema was not found at snapshot time. The snapshot now creates the missing schema.
+
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.
 - Bumped `protobuf` from 5.29.6 to 6.33.6, the 6.x line that dbt-core 1.12 requires.

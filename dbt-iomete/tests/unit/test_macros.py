@@ -1,6 +1,7 @@
 import unittest
 from unittest import mock
 import re
+from types import SimpleNamespace
 from jinja2 import Environment, FileSystemLoader
 
 
@@ -421,3 +422,38 @@ class TestSnapshotMergeMacro(unittest.TestCase):
 
         self.assertIn("when matched and ( DBT_INTERNAL_DEST.dbt_valid_to = to_timestamp('9999-12-31') "
                       'or DBT_INTERNAL_DEST.dbt_valid_to is null )', sql)
+
+
+class TestSnapshotCreatesMissingSchema(unittest.TestCase):
+
+    def setUp(self):
+        from dbt_common.clients.jinja import get_environment
+
+        jinja_env = get_environment()
+        jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
+
+        self.created_schemas = []
+
+        def create_schema(relation):
+            self.created_schemas.append(relation)
+            raise _MacroReturn(relation)
+
+        config = mock.Mock()
+        config.get = lambda key, default=None: default
+
+        template = jinja_env.get_template('materializations/snapshot.sql', globals={
+            'config': config,
+            'model': {'name': 'my_snapshot', 'database': 'spark_catalog', 'schema': 'analytics'},
+            'get_or_create_relation': lambda **kwargs: (False, SimpleNamespace(is_table=True)),
+            # the sandbox refuses to call Mock methods
+            'adapter': SimpleNamespace(check_schema_exists=lambda database, schema: False),
+            'api': SimpleNamespace(Relation=SimpleNamespace(create=lambda **kwargs: kwargs)),
+            'create_schema': create_schema,
+        })
+        self.materialization = template.module.dbt_macro__materialization_snapshot_iomete
+
+    def test_missing_schema_is_created_from_a_relation(self):
+        with self.assertRaises(_MacroReturn):
+            self.materialization()
+
+        self.assertEqual(self.created_schemas, [{'database': 'spark_catalog', 'schema': 'analytics'}])
