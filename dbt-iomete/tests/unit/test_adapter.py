@@ -295,6 +295,49 @@ class TestSparkAdapter(unittest.TestCase):
             with self.assertRaises(DbtRuntimeError):
                 adapter.list_relations_without_caching(schema_relation)
 
+    def test_list_relations_treats_catalog_without_view_support_as_having_no_views(self):
+        set_invocation_context({})
+        config = self._get_target_http(self.project_cfg)
+        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        config.args.single_threaded = True
+        schema_relation = adapter.Relation.create(schema='analytics')
+
+        for message in (
+            "org.apache.spark.sql.AnalysisException: Catalog my_catalog does not support views.",
+            "[MISSING_CATALOG_ABILITY.VIEWS] Catalog `my_catalog` does not support VIEWS.",
+        ):
+            def fake_execute_macro(macro_name, kwargs=None):
+                if macro_name == 'list_tables':
+                    return [{'tableName': 'a_table', 'isTemporary': False}]
+                if macro_name == 'list_views':
+                    raise DbtRuntimeError(message)
+                raise AssertionError(f"unexpected macro {macro_name}")
+
+            with self.subTest(message=message), \
+                    mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro), \
+                    mock.patch.object(adapter, '_build_relation_with_columns',
+                                      side_effect=lambda schema_relation, identifier, rel_type:
+                                      adapter.Relation.create(identifier=identifier, type=rel_type)):
+                relations = adapter.list_relations_without_caching(schema_relation)
+
+                self.assertEqual([(rel.identifier, rel.type) for rel in relations],
+                                 [('a_table', RelationType.Table)])
+
+    def test_list_relations_reraises_other_list_views_errors(self):
+        set_invocation_context({})
+        config = self._get_target_http(self.project_cfg)
+        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        schema_relation = adapter.Relation.create(schema='analytics')
+
+        def fake_execute_macro(macro_name, kwargs=None):
+            if macro_name == 'list_tables':
+                return [{'tableName': 'a_table', 'isTemporary': False}]
+            raise DbtRuntimeError("PERMISSION_DENIED")
+
+        with mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro):
+            with self.assertRaises(DbtRuntimeError):
+                adapter.list_relations_without_caching(schema_relation)
+
     def _catalog_with_failing_describe(self, broken_table_fields):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)

@@ -41,6 +41,7 @@ KEY_TABLE_STATISTICS = 'Statistics'
 # Iceberg REST catalogs report it as `NoSuchNamespaceException` instead.
 SCHEMA_NOT_FOUND_MESSAGES = ("SCHEMA_NOT_FOUND", "NoSuchDatabaseException", "NoSuchNamespaceException")
 
+VIEWS_NOT_SUPPORTED_MESSAGES = ("MISSING_CATALOG_ABILITY.VIEWS", "does not support views")
 TEMP_VIEW_NOT_FOUND_MESSAGES = ("Table or view not found", "NoSuchTableException")
 TABLE_NOT_FOUND_MESSAGES = ("TABLE_OR_VIEW_NOT_FOUND",) + TEMP_VIEW_NOT_FOUND_MESSAGES
 
@@ -130,7 +131,7 @@ class SparkAdapter(SQLAdapter):
         # dbt expects [] for a missing schema: it lists schemas it is about to create.
         try:
             table_rows = self.execute_macro(LIST_TABLES_MACRO_NAME, kwargs={"database": schema_relation})
-            view_rows = self.execute_macro(LIST_VIEWS_MACRO_NAME, kwargs={"database": schema_relation})
+            view_rows = self._list_views(schema_relation)
         except DbtRuntimeError as e:
             if _error_contains(e, SCHEMA_NOT_FOUND_MESSAGES):
                 return []
@@ -172,6 +173,14 @@ class SparkAdapter(SQLAdapter):
                     ))
 
         return relations
+
+    def _list_views(self, schema_relation: SparkRelation) -> List[Any]:
+        try:
+            return self.execute_macro(LIST_VIEWS_MACRO_NAME, kwargs={"database": schema_relation})
+        except DbtRuntimeError as e:
+            if _error_contains(e, VIEWS_NOT_SUPPORTED_MESSAGES):
+                return []
+            raise
 
     def _list_relations_executor(self):
         threading_config = _ListRelationsThreadingConfig(
