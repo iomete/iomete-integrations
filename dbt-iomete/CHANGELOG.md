@@ -8,6 +8,7 @@
 - Fixed overlapping runs of the same incremental SQL model or snapshot silently merging each other's data. Each run now stages its changes in its own session temporary view. If two runs write the same table at once, one may fail with an Iceberg commit conflict; rerun it. Python incremental models are not covered by this fix.
 - Fixed failed snapshots leaving a `<snapshot>__dbt_tmp` view in the target schema. Views left by earlier versions are not removed; drop them manually.
 - Fixed dbt unit tests failing to create their temporary view.
+- Documented that every snapshot run creates an Iceberg table snapshot, and how to clean them up.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.
