@@ -481,8 +481,8 @@ class TestSparkAdapter(unittest.TestCase):
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
         for staging in (
-            adapter.Relation.create(identifier='spark_catalog__analytics__my_model__1a2b3c4d__dbt_tmp'),
-            adapter.Relation.create(identifier='spark_catalog__analytics__my_snapshot__1a2b3c4d__dbt_tmp', type='view'),
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_model__dbt_tmp'),
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_snapshot__dbt_tmp', type='view'),
         ):
             with self.subTest(staging=str(staging)), \
                     mock.patch.object(adapter, 'execute_macro',

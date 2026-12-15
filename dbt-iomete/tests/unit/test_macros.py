@@ -388,7 +388,6 @@ class TestIncrementalMaterialization(unittest.TestCase):
             'incremental_validate_on_schema_change': lambda on_schema_change, default: default,
             'load_relation': lambda relation: relation,
             'make_temp_relation': _make_temp_relation,
-            'invocation_id': '1a2b3c4d-0000-0000-0000-000000000000',
             'statement': lambda *args, **kwargs: kwargs['caller'](),
             'run_hooks': lambda hooks: '',
             'create_table_as': create_table_as,
@@ -401,8 +400,7 @@ class TestIncrementalMaterialization(unittest.TestCase):
         return staged[0]
 
     def test_sql_model_stages_in_an_unqualified_session_temp_view(self):
-        self.assertEqual(str(self._staged_relation('sql')),
-                         'my_catalog__my_schema__my_model__1a2b3c4d__dbt_tmp')
+        self.assertEqual(str(self._staged_relation('sql')), 'my_catalog__my_schema__my_model__dbt_tmp')
 
     def test_python_model_staging_relation_is_unchanged(self):
         self.assertEqual(str(self._staged_relation('python')),
@@ -663,7 +661,6 @@ class TestSnapshotStagingRelation(unittest.TestCase):
 
         template = jinja_env.get_template('materializations/snapshot.sql', globals={
             'make_temp_relation': _make_temp_relation,
-            'invocation_id': '1a2b3c4d-0000-0000-0000-000000000000',
             'snapshot_staging_table': lambda strategy, sql, target_relation: 'select 1',
             'statement': statement,
             'create_table_as': adapters.module.iomete__create_table_as,
@@ -679,4 +676,4 @@ class TestSnapshotStagingRelation(unittest.TestCase):
 
         self.assertEqual(staging.type, 'view')
         self.assertEqual(statements, ['create or replace temporary view '
-                                      'my_catalog__my_schema__my_snapshot__1a2b3c4d__dbt_tmp as select 1'])
+                                      'my_catalog__my_schema__my_snapshot__dbt_tmp as select 1'])

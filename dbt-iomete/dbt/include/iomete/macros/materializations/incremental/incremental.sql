@@ -17,10 +17,8 @@
 
   {% set target_relation = this %}
   {% set existing_relation = load_relation(this) %}
-  {%- if language == 'sql' -%}
-    {% set tmp_relation = make_temp_relation(this, '__' ~ invocation_id[:8] ~ '__dbt_tmp') %}
-  {%- else -%}
-    {% set tmp_relation = make_temp_relation(this) %}
+  {% set tmp_relation = make_temp_relation(this) %}
+  {%- if language == 'python' -%}
     {%- set tmp_relation = tmp_relation.incorporate(path={"identifier": "global_temp." ~ tmp_relation.identifier}).include(database=true) -%}
   {%- endif -%}
 

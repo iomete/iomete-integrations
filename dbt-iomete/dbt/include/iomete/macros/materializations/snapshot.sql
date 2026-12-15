@@ -37,7 +37,7 @@
 
 
 {% macro iomete_build_snapshot_staging_table(strategy, sql, target_relation) %}
-    {%- set tmp_relation = make_temp_relation(target_relation, '__' ~ invocation_id[:8] ~ '__dbt_tmp').incorporate(type='view') -%}
+    {%- set tmp_relation = make_temp_relation(target_relation).incorporate(type='view') -%}
 
     {% set select = snapshot_staging_table(strategy, sql, target_relation) %}
 
