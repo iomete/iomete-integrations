@@ -23,6 +23,9 @@ logger = AdapterLogger("Spark")
 
 NUMBERS = DECIMALS + (int, float)
 IOMETE_DEFAULT_CATALOG_NAME = "spark_catalog"
+# Incremental collect defers a SELECT's last stage to FetchResults, which dbt
+# skips for hooks, so runtime errors there would never surface.
+DEFAULT_SERVER_SIDE_PARAMETERS = {"spark.sql.thriftServer.incrementalCollect": "false"}
 
 
 @dataclass
@@ -271,7 +274,8 @@ class SparkConnectionManager(SQLConnectionManager):
                     database=creds.database,
                     username=creds.user,
                     password=creds.token,
-                    data_plane=creds.dataplane
+                    data_plane=creds.dataplane,
+                    configuration=_session_configuration(creds.server_side_parameters),
                 )
                 handle = PyhiveConnectionWrapper(conn)
                 break
@@ -304,14 +308,30 @@ class SparkConnectionManager(SQLConnectionManager):
                     time.sleep(creds.connect_timeout)
                 else:
                     raise FailedToConnectError(
-                        'Failed to connect! Make sure host, port, protocol (https/http) is correct!'
+                        _server_error_message(e)
+                        or 'Failed to connect! Make sure host, port, protocol (https/http) is correct!'
                     ) from e
         else:
+            message = _server_error_message(exc)
+            if message:
+                raise FailedToConnectError(message) from exc
             raise exc
 
         connection.handle = handle
         connection.state = ConnectionState.OPEN
         return connection
+
+
+def _session_configuration(server_side_parameters: Dict[str, Any]) -> Dict[str, str]:
+    params = {**DEFAULT_SERVER_SIDE_PARAMETERS, **server_side_parameters}
+    # The Thrift server applies only `set:`-prefixed OpenSession keys to the Spark session.
+    return {f"set:hiveconf:{k}": str(v).lower() if isinstance(v, bool) else str(v) for k, v in params.items()}
+
+
+def _server_error_message(exc: Exception) -> Optional[str]:
+    status = getattr(exc.args[0], 'status', None) if exc.args else None
+    message = getattr(status, 'errorMessage', None)
+    return f'Failed to connect: {message}' if message else None
 
 
 def _is_retryable_error(exc: Exception) -> Optional[str]:

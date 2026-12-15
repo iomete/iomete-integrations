@@ -5,11 +5,15 @@ from unittest import mock
 import agate
 
 from dbt.adapters.contracts.relation import RelationType
+from dbt.adapters.exceptions import FailedToConnectError
 from dbt.exceptions import DbtProfileError
 from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.context import set_invocation_context
 from dbt_common.utils.executor import MultiThreadedExecutor, SingleThreadedExecutor
 from dbt.adapters.iomete import SparkAdapter
+from dbt.adapters.iomete.connections import SparkConnectionManager
+from pyhive.exc import OperationalError
+from TCLIService.ttypes import TOpenSessionResp, TStatus, TStatusCode
 from .utils import config_from_parts_or_dicts
 
 
@@ -420,3 +424,54 @@ class TestSparkAdapter(unittest.TestCase):
         self.assertEqual(view.type, RelationType.View)
         self.assertIsNone(view.provider)
         self.assertFalse(view.is_iceberg)
+
+    def _connect_configuration(self, extra_output=None):
+        config = self._get_target_http(self.project_cfg, extra_output)
+        connection = mock.Mock(state=None, credentials=config.credentials)
+        with mock.patch('dbt.adapters.iomete.connections.hive.connect') as connect:
+            SparkConnectionManager.open(connection)
+        return connect.call_args.kwargs['configuration']
+
+    def test_connect_disables_incremental_collect_by_default(self):
+        self.assertEqual(
+            self._connect_configuration(),
+            {'set:hiveconf:spark.sql.thriftServer.incrementalCollect': 'false'},
+        )
+
+    def test_connect_applies_server_side_parameters_over_default(self):
+        configuration = self._connect_configuration({'server_side_parameters': {
+            'spark.sql.thriftServer.incrementalCollect': True,
+            'spark.sql.shuffle.partitions': 8,
+            'spark.sql.ansi.enabled': False,
+        }})
+        self.assertEqual(configuration, {
+            'set:hiveconf:spark.sql.thriftServer.incrementalCollect': 'true',
+            'set:hiveconf:spark.sql.shuffle.partitions': '8',
+            'set:hiveconf:spark.sql.ansi.enabled': 'false',
+        })
+
+    def _open_failing_with(self, error, extra_output=None):
+        config = self._get_target_http(self.project_cfg, extra_output)
+        connection = mock.Mock(state=None, credentials=config.credentials)
+        with mock.patch('dbt.adapters.iomete.connections.hive.connect', side_effect=error), \
+                self.assertRaises(FailedToConnectError) as raised:
+            SparkConnectionManager.open(connection)
+        return str(raised.exception)
+
+    def test_connect_reports_server_rejection(self):
+        message = "Cannot modify the value of a Spark config: spark.driver.memory"
+        error = OperationalError(TOpenSessionResp(
+            status=TStatus(statusCode=TStatusCode.ERROR_STATUS, errorMessage=message)))
+        self.assertIn(message, self._open_failing_with(error))
+
+    def test_connect_reports_server_rejection_after_retry_all(self):
+        message = "Cannot modify the value of a Spark config: spark.driver.memory"
+        error = OperationalError(TOpenSessionResp(
+            status=TStatus(statusCode=TStatusCode.ERROR_STATUS, errorMessage=message)))
+        with mock.patch('dbt.adapters.iomete.connections.time.sleep'):
+            reported = self._open_failing_with(
+                error, {'retry_all': True, 'connect_retries': 1, 'connect_timeout': 0})
+        self.assertIn(message, reported)
+
+    def test_connect_keeps_generic_message_without_server_error(self):
+        self.assertIn('Make sure host, port', self._open_failing_with(OSError("connection refused")))
