@@ -106,7 +106,7 @@
   {% endif %}
 
   {% if not adapter.check_schema_exists(model.database, model.schema) %}
-    {% do create_schema(model.database, model.schema) %}
+    {% do create_schema(api.Relation.create(database=model.database, schema=model.schema)) %}
   {% endif %}
 
   {%- if not target_relation.is_table -%}
