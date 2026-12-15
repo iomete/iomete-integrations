@@ -1,6 +1,6 @@
 from concurrent.futures import Future, as_completed
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Union, Iterable, Type
+from typing import Optional, List, Dict, Any, Union, Iterable, Type, Tuple
 import agate
 from dbt.adapters.contracts.connection import AdapterResponse
 from dbt.adapters.contracts.relation import RelationType
@@ -41,10 +41,14 @@ KEY_TABLE_STATISTICS = 'Statistics'
 # Iceberg REST catalogs report it as `NoSuchNamespaceException` instead.
 SCHEMA_NOT_FOUND_MESSAGES = ("SCHEMA_NOT_FOUND", "NoSuchDatabaseException", "NoSuchNamespaceException")
 
+VIEWS_NOT_SUPPORTED_MESSAGES = ("MISSING_CATALOG_ABILITY.VIEWS", "does not support views")
+TEMP_VIEW_NOT_FOUND_MESSAGES = ("Table or view not found", "NoSuchTableException")
+TABLE_NOT_FOUND_MESSAGES = ("TABLE_OR_VIEW_NOT_FOUND",) + TEMP_VIEW_NOT_FOUND_MESSAGES
 
-def _is_schema_not_found(error_message: Optional[str]) -> bool:
-    error_message = error_message or ""
-    return any(token in error_message for token in SCHEMA_NOT_FOUND_MESSAGES)
+
+def _error_contains(error: Exception, messages: Iterable[str]) -> bool:
+    error_message = getattr(error, "msg", None) or str(error)
+    return any(message in error_message for message in messages)
 
 
 @dataclass
@@ -123,16 +127,13 @@ class SparkAdapter(SQLAdapter):
     def list_relations_without_caching(
             self, schema_relation: SparkRelation
     ) -> List[SparkRelation]:
-        # `SHOW TABLES` may list both tables and views; `SHOW VIEWS` lists only
-        # views, so the view name set tells us how to type each relation.
-        # `SHOW TABLES/VIEWS IN <schema>` raises when the schema does not exist,
-        # but dbt expects an empty list for a missing schema (it calls this while
-        # caching schemas it is about to create).
+        # `SHOW TABLES` also lists views; only `SHOW VIEWS` tells them apart.
+        # dbt expects [] for a missing schema: it lists schemas it is about to create.
         try:
             table_rows = self.execute_macro(LIST_TABLES_MACRO_NAME, kwargs={"database": schema_relation})
-            view_rows = self.execute_macro(LIST_VIEWS_MACRO_NAME, kwargs={"database": schema_relation})
+            view_rows = self._list_views(schema_relation)
         except DbtRuntimeError as e:
-            if _is_schema_not_found(getattr(e, "msg", str(e))):
+            if _error_contains(e, SCHEMA_NOT_FOUND_MESSAGES):
                 return []
             raise
 
@@ -143,30 +144,43 @@ class SparkAdapter(SQLAdapter):
         targets = [(view_name, RelationType.View) for view_name in view_names]
         targets.extend([(table_name, RelationType.Table) for table_name in table_names])
 
-        # Fetch details of each relation in parallel via `describe extended`.
-        # A single relation may fail to describe (e.g. a broken view or a
-        # concurrently dropped table); skip it rather than failing the whole
-        # schema listing.
+        # Never leave an existing relation out: dbt would treat it as missing and recreate it, losing its data.
         relations: List[SparkRelation] = []
         with self._list_relations_executor() as tpe:
-            futures: Dict[Future[SparkRelation], str] = {
+            futures: Dict[Future[SparkRelation], Tuple[str, RelationType]] = {
                 tpe.submit_connected(
                     self, identifier,
                     self._build_relation_with_columns, schema_relation, identifier, rel_type
-                ): identifier
+                ): (identifier, rel_type)
                 for identifier, rel_type in targets
             }
             for future in as_completed(futures):
-                identifier = futures[future]
+                identifier, rel_type = futures[future]
                 try:
                     relations.append(future.result())
                 except Exception as e:
+                    if _error_contains(e, TABLE_NOT_FOUND_MESSAGES):
+                        continue
                     logger.warning(
-                        f"Skipping relation '{schema_relation}.{identifier}' "
-                        f"while listing schema: {e}"
+                        f"Could not describe relation '{schema_relation}.{identifier}' "
+                        f"while listing schema, keeping it with unknown details: {e}"
                     )
+                    relations.append(self.Relation.create(
+                        database=schema_relation.database,
+                        schema=schema_relation.schema,
+                        identifier=identifier,
+                        type=rel_type,
+                    ))
 
         return relations
+
+    def _list_views(self, schema_relation: SparkRelation) -> List[Any]:
+        try:
+            return self.execute_macro(LIST_VIEWS_MACRO_NAME, kwargs={"database": schema_relation})
+        except DbtRuntimeError as e:
+            if _error_contains(e, VIEWS_NOT_SUPPORTED_MESSAGES):
+                return []
+            raise
 
     def _list_relations_executor(self):
         threading_config = _ListRelationsThreadingConfig(
@@ -249,7 +263,7 @@ class SparkAdapter(SQLAdapter):
             # spark would throw error when table doesn't exist, where other
             # CDW would just return and empty list, normalizing the behavior here
             errmsg = getattr(e, "msg", "")
-            if "Table or view not found" in errmsg or "NoSuchTableException" in errmsg:
+            if any(message in errmsg for message in TEMP_VIEW_NOT_FOUND_MESSAGES):
                 return []
             else:
                 raise e
@@ -296,7 +310,12 @@ class SparkAdapter(SQLAdapter):
 
         columns: List[Dict[str, Any]] = []
         for relation in self.list_relations(database, schema):
-            columns.extend(self._get_columns_for_catalog(relation))
+            try:
+                columns.extend(self._get_columns_for_catalog(relation))
+            except DbtRuntimeError as e:
+                if relation.table_fields is not None:
+                    raise
+                logger.warning(f"Leaving the columns of '{relation}' out of the catalog: {e}")
         return agate.Table.from_object(
             columns, column_types=DEFAULT_TYPE_TESTER
         )
