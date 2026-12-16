@@ -11,12 +11,15 @@ from dbt_common.utils.encoding import DECIMALS
 
 from TCLIService.ttypes import TOperationState as ThriftState
 from pyhive import hive
+from thrift.transport.THttpClient import THttpClient
 
 from datetime import datetime
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
+import http.client
+import ssl
 import time
 
 logger = AdapterLogger("Spark")
@@ -44,6 +47,8 @@ class SparkCredentials(Credentials):
     connect_timeout: int = 120
     server_side_parameters: Dict[str, Any] = field(default_factory=dict)
     retry_all: bool = False
+    request_timeout: int = 120
+    fetch_timeout: int = 3600
 
     _ALIASES = {
         'catalog': 'database',
@@ -52,6 +57,10 @@ class SparkCredentials(Credentials):
     def __post_init__(self):
         if self.database is not None and not self.database.strip():
             raise ValidationError(f"Invalid catalog name : {self.database}.")
+
+        for name in ('request_timeout', 'fetch_timeout'):
+            if getattr(self, name) < 1:
+                raise ValidationError(f"{name} must be a positive integer, got: {getattr(self, name)}.")
         if self.database is None:
             self.database = IOMETE_DEFAULT_CATALOG_NAME
 
@@ -74,8 +83,63 @@ class SparkCredentials(Credentials):
     def unique_field(self):
         return f"{self.scheme}://{self.host}:{self.port}/dataplane/{self.dataplane}/lakehouse/{self.lakehouse}"
 
+    @property
+    def lakehouse_url(self):
+        base = f"{self.scheme}://{self.host}:{self.port}"
+        if self.dataplane:
+            base += f"/data-plane/{self.dataplane}"
+        return f"{base}/lakehouse/{self.lakehouse}"
+
     def _connection_keys(self):
         return 'host', 'port','dataplane', 'lakehouse', 'database', 'schema'
+
+
+class HttpStatusError(Exception):
+    def __init__(self, status, reason, body):
+        super().__init__(f"HTTP {status} {reason}: {body}")
+        self.status = status
+
+
+TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPException, HttpStatusError)
+CLEANUP_ERRORS = (EnvironmentError,) + TRANSPORT_ERRORS
+
+
+class IometeHttpClient(THttpClient):
+    def __init__(self, url, request_timeout, fetch_timeout):
+        ssl_context = None
+        if url.startswith('https:'):
+            ssl_context = ssl.create_default_context()
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+        super().__init__(url, ssl_context=ssl_context)
+        self._timeouts = {'request_timeout': request_timeout, 'fetch_timeout': fetch_timeout}
+        self.use_timeout('request_timeout')
+
+    def use_timeout(self, name):
+        self._timeout_name = name
+        self.setTimeout(self._timeouts[name] * 1000)
+
+    def _timeout_error(self):
+        name = self._timeout_name
+        return TimeoutError(f"No reply within {name} ({self._timeouts[name]}s)")
+
+    def flush(self):
+        try:
+            super().flush()
+        except TimeoutError as e:
+            raise self._timeout_error() from e
+        if self.code != 200:
+            try:
+                body = self.read(1024).decode(errors='replace')
+            except (OSError, http.client.HTTPException):
+                body = ''
+            raise HttpStatusError(self.code, self.message, ' '.join(body.split()))
+
+    def read(self, sz):
+        try:
+            return super().read(sz)
+        except TimeoutError as e:
+            raise self._timeout_error() from e
 
 
 class PyhiveConnectionWrapper(object):
@@ -83,8 +147,9 @@ class PyhiveConnectionWrapper(object):
 
     # https://forums.databricks.com/questions/2157/in-apache-spark-sql-can-we-roll-back-the-transacti.html  # noqa
 
-    def __init__(self, handle):
+    def __init__(self, handle, transport):
         self.handle = handle
+        self._transport = transport
         self._cursor = None
 
     def cursor(self):
@@ -97,7 +162,7 @@ class PyhiveConnectionWrapper(object):
             # the connection is cancelled
             try:
                 self._cursor.cancel()
-            except EnvironmentError as exc:
+            except CLEANUP_ERRORS as exc:
                 logger.debug(
                     "Exception while cancelling query: {}".format(exc)
                 )
@@ -108,17 +173,26 @@ class PyhiveConnectionWrapper(object):
             # the connection is cancelled
             try:
                 self._cursor.close()
-            except EnvironmentError as exc:
+            except CLEANUP_ERRORS as exc:
                 logger.debug(
                     "Exception while closing cursor: {}".format(exc)
                 )
-        self.handle.close()
+        try:
+            self.handle.close()
+        except CLEANUP_ERRORS as exc:
+            logger.debug("Exception while closing session: {}".format(exc))
+            self._transport.close()
 
     def rollback(self, *args, **kwargs):
         pass
 
     def fetchall(self):
-        return self._cursor.fetchall()
+        # With incrementalCollect a SELECT runs during FetchResults, so a fetch can last as long as the query.
+        self._transport.use_timeout('fetch_timeout')
+        try:
+            return self._cursor.fetchall()
+        finally:
+            self._transport.use_timeout('request_timeout')
 
     def execute(self, sql, bindings=None):
         sql = sql.strip().rstrip(";\n")
@@ -202,15 +276,29 @@ class SparkConnectionManager(SQLConnectionManager):
         except Exception as exc:
             logger.debug("Error while running:\n{}".format(sql))
             logger.debug(exc)
-            if len(exc.args) == 0:
+            if isinstance(exc, TRANSPORT_ERRORS):
+                raise self._lost_connection(exc) from exc
+            if len(exc.args) == 0 and str(exc):
                 raise
 
-            thrift_resp = exc.args[0]
+            thrift_resp = exc.args[0] if exc.args else None
             if hasattr(thrift_resp, 'status'):
                 msg = thrift_resp.status.errorMessage
-                raise DbtRuntimeError(msg)
+                raise DbtRuntimeError(msg or _describe(exc))
             else:
-                raise DbtRuntimeError(str(exc))
+                raise DbtRuntimeError(str(exc) or _describe(exc))
+
+    def _lost_connection(self, exc):
+        return DbtRuntimeError(
+            f"Lost connection to lakehouse {self.profile.credentials.lakehouse} while running a query "
+            f"({_describe(exc)}). The driver may have restarted or run out of memory."
+        )
+
+    def execute(self, sql, auto_begin=False, fetch=False, limit=None):
+        try:
+            return super().execute(sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
+        except TRANSPORT_ERRORS as exc:
+            raise self._lost_connection(exc) from exc
 
     def cancel(self, connection):
         connection.handle.cancel()
@@ -253,34 +341,27 @@ class SparkConnectionManager(SQLConnectionManager):
             return connection
 
         creds = connection.credentials
-        exc = None
 
         for i in range(1 + creds.connect_retries):
             try:
                 cls.validate_creds(creds, ['host', 'port', 'user', 'token', 'lakehouse', 'dataplane'])
+                transport = IometeHttpClient(creds.lakehouse_url, creds.request_timeout, creds.fetch_timeout)
+                hive.Connection._set_authorization_header(transport, creds.user, creds.token)
                 conn = hive.connect(
-                    scheme=creds.scheme,
-                    host=creds.host,
-                    port=creds.port,
-                    lakehouse=creds.lakehouse,
                     database=creds.database,
                     username=creds.user,
-                    password=creds.token,
-                    data_plane=creds.dataplane,
                     configuration=_session_configuration(creds.server_side_parameters),
+                    thrift_transport=transport,
                 )
-                handle = PyhiveConnectionWrapper(conn)
+                handle = PyhiveConnectionWrapper(conn, transport)
                 break
             except Exception as e:
                 exc = e
-                if isinstance(e, EOFError):
-                    # The user almost certainly has invalid credentials.
-                    # Perhaps a password is invalid, or something
-                    msg = 'Failed to connect. Make sure lakehouse is in non-terminated state ' \
-                          'and credentials (user/password) are correct'
-                    raise FailedToConnectError(msg) from e
-                retryable_message = _is_retryable_error(e)
-                if retryable_message and creds.connect_retries > 0:
+                error_msg, retryable = _connect_error(e, creds.lakehouse_url)
+                if error_msg and not retryable:
+                    raise FailedToConnectError(error_msg) from e
+                retryable_message = error_msg or _is_retryable_error(e)
+                if retryable_message and i < creds.connect_retries:
                     msg = (
                         f"Warning: {retryable_message}\n\tRetrying in "
                         f"{creds.connect_timeout} seconds "
@@ -288,7 +369,7 @@ class SparkConnectionManager(SQLConnectionManager):
                     )
                     logger.warning(msg)
                     time.sleep(creds.connect_timeout)
-                elif creds.retry_all and creds.connect_retries > 0:
+                elif creds.retry_all and i < creds.connect_retries:
                     msg = (
                         f"Warning: {getattr(exc, 'message', 'No message')}, "
                         f"retrying due to 'retry_all' configuration "
@@ -300,14 +381,10 @@ class SparkConnectionManager(SQLConnectionManager):
                     time.sleep(creds.connect_timeout)
                 else:
                     raise FailedToConnectError(
-                        _server_error_message(e)
+                        error_msg
+                        or _server_error_message(e)
                         or 'Failed to connect! Make sure host, port, protocol (https/http) is correct!'
                     ) from e
-        else:
-            message = _server_error_message(exc)
-            if message:
-                raise FailedToConnectError(message) from exc
-            raise exc
 
         connection.handle = handle
         connection.state = ConnectionState.OPEN
@@ -324,6 +401,27 @@ def _server_error_message(exc: Exception) -> Optional[str]:
     status = getattr(exc.args[0], 'status', None) if exc.args else None
     message = getattr(status, 'errorMessage', None)
     return f'Failed to connect: {message}' if message else None
+
+
+def _describe(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def _connect_error(exc: Exception, url: str) -> Tuple[Optional[str], bool]:
+    if isinstance(exc, HttpStatusError):
+        if exc.status in (401, 403):
+            return f"Authentication failed for {url} (HTTP {exc.status}). Check user and token.", False
+        if exc.status == 404:
+            return f"Lakehouse not found at {url} (HTTP 404). Check lakehouse and dataplane.", False
+        if exc.status in (502, 503, 504):
+            return (
+                f"Lakehouse at {url} is not ready or unreachable (HTTP {exc.status}), "
+                f"for example still starting."
+            ), True
+        return f"Failed to connect to {url}: {exc}", False
+    if isinstance(exc, TRANSPORT_ERRORS):
+        return f"No response from {url} ({_describe(exc)}).", True
+    return None, False
 
 
 def _is_retryable_error(exc: Exception) -> Optional[str]:
