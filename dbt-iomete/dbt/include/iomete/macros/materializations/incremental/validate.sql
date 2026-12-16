@@ -42,3 +42,24 @@
 
   {% do return(raw_strategy) %}
 {% endmacro %}
+
+
+{% macro dbt_iomete_validate_no_removed_columns(target_relation, dest_columns, source_columns) %}
+  {%- set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') -%}
+  {% if on_schema_change == 'ignore' %}
+    {%- set source_names = source_columns | map('lower') | list -%}
+    {%- set missing_columns = [] -%}
+    {%- for column in dest_columns if column | lower not in source_names -%}
+      {%- do missing_columns.append(column | replace('`', '')) -%}
+    {%- endfor -%}
+
+    {% if missing_columns %}
+      {% do exceptions.raise_compiler_error(
+          "Incremental model " ~ model['name'] ~ " is missing columns that exist in " ~ target_relation ~ ": "
+          ~ missing_columns | join(', ') ~ ". on_schema_change is 'ignore', which does not allow removing columns. "
+          ~ "Use 'append_new_columns' to keep them (new rows get NULL), 'sync_all_columns' to drop them, "
+          ~ "or run with --full-refresh."
+      ) %}
+    {% endif %}
+  {% endif %}
+{% endmacro %}
