@@ -1,11 +1,12 @@
 {% macro get_insert_sql(source_relation, target_relation, insert_clause) %}
 
     {%- set dest_columns = adapter.get_columns_in_relation(target_relation) | map(attribute='quoted') | list -%}
-    {%- set source_columns = adapter.get_columns_in_relation(source_relation) | map(attribute='quoted') | list -%}
+    {%- set source_columns = adapter.get_columns_in_relation(source_relation) | map(attribute='quoted') | map('lower') | list -%}
+    {%- do dbt_iomete_validate_no_removed_columns(target_relation, dest_columns, source_columns) -%}
 
     {%- set select_columns = [] -%}
     {%- for col in dest_columns -%}
-        {%- do select_columns.append(col if col in source_columns else 'NULL AS ' ~ col) -%}
+        {%- do select_columns.append(col if col | lower in source_columns else 'NULL AS ' ~ col) -%}
     {%- endfor %}
 
     {{ insert_clause }} {{ target_relation }} ({{ dest_columns | join(', ') }})
@@ -48,22 +49,23 @@
 
 {% macro iomete__get_merge_sql(target, source, unique_key, dest_columns, incremental_predicates) %}
   {%- set predicates = [] if incremental_predicates is none else [] + incremental_predicates -%}
-  {%- set source_columns = adapter.get_columns_in_relation(source) | map(attribute='quoted') | list -%}
+  {%- set source_columns = adapter.get_columns_in_relation(source) | map(attribute='quoted') | map('lower') | list -%}
   {%- set dest_columns = adapter.get_columns_in_relation(target) -%}
+  {%- do dbt_iomete_validate_no_removed_columns(target, dest_columns | map(attribute='quoted') | list, source_columns) -%}
   {%- set merge_update_columns = config.get('merge_update_columns') -%}
   {%- set merge_exclude_columns = config.get('merge_exclude_columns') -%}
   {%- set all_update_columns = get_merge_update_columns(merge_update_columns, merge_exclude_columns, dest_columns) -%}
 
   {%- set update_columns = [] -%}
   {%- for column_name in all_update_columns -%}
-    {% if column_name in source_columns %}
+    {% if column_name | lower in source_columns %}
       {% do update_columns.append(column_name) %}
     {% endif %}
   {%- endfor -%}
 
   {%- set insert_columns = [] -%}
   {%- for col in dest_columns -%}
-    {% if col.quoted in source_columns %}
+    {% if col.quoted | lower in source_columns %}
       {% do insert_columns.append(col.quoted) %}
     {% endif %}
   {%- endfor -%}
