@@ -13,6 +13,7 @@ from dbt.adapters.contracts.relation import RelationConfig
 from dbt.adapters.__about__ import version as dbt_adapters_version
 from dbt.adapters.sql import SQLAdapter
 from dbt.adapters.iomete import SparkConnectionManager
+from dbt.adapters.iomete.connections import TRANSPORT_ERRORS
 from dbt.adapters.iomete import SparkRelation
 from dbt.adapters.iomete import SparkColumn
 from dbt.adapters.base import BaseRelation
@@ -47,8 +48,18 @@ TABLE_NOT_FOUND_MESSAGES = ("TABLE_OR_VIEW_NOT_FOUND",) + TEMP_VIEW_NOT_FOUND_ME
 
 
 def _error_contains(error: Exception, messages: Iterable[str]) -> bool:
+    if _caused_by_transport_error(error):
+        return False
     error_message = getattr(error, "msg", None) or str(error)
     return any(message in error_message for message in messages)
+
+
+def _caused_by_transport_error(error: Optional[BaseException]) -> bool:
+    while error is not None:
+        if isinstance(error, TRANSPORT_ERRORS):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 @dataclass
@@ -262,8 +273,7 @@ class SparkAdapter(SQLAdapter):
         except DbtRuntimeError as e:
             # spark would throw error when table doesn't exist, where other
             # CDW would just return and empty list, normalizing the behavior here
-            errmsg = getattr(e, "msg", "")
-            if any(message in errmsg for message in TEMP_VIEW_NOT_FOUND_MESSAGES):
+            if _error_contains(e, TEMP_VIEW_NOT_FOUND_MESSAGES):
                 return []
             else:
                 raise e
