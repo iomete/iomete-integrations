@@ -55,10 +55,14 @@ def _error_contains(error: Exception, messages: Iterable[str]) -> bool:
 
 
 def _caused_by_transport_error(error: Optional[BaseException]) -> bool:
-    while error is not None:
+    seen = set()
+
+    while error is not None and id(error) not in seen:
         if isinstance(error, TRANSPORT_ERRORS):
             return True
+        seen.add(id(error))
         error = error.__cause__ or error.__context__
+
     return False
 
 

@@ -8,6 +8,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 from dbt.adapters.exceptions import FailedToConnectError
+from pyhive.exc import OperationalError
+from TCLIService import TCLIService, ttypes
+from thrift.protocol.TBinaryProtocol import TBinaryProtocol
+from thrift.Thrift import TMessageType
+from thrift.transport.TTransport import TMemoryBuffer
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.exceptions import DbtRuntimeError
 
@@ -18,6 +23,28 @@ from dbt.adapters.iomete.connections import (
     SparkConnectionManager,
     SparkCredentials,
 )
+
+
+def _thrift_reply(name, result):
+    buffer = TMemoryBuffer()
+    protocol = TBinaryProtocol(buffer)
+    protocol.writeMessageBegin(name, TMessageType.REPLY, 0)
+    result.write(protocol)
+    protocol.writeMessageEnd()
+    return buffer.getvalue()
+
+
+HANDLE_ID = ttypes.THandleIdentifier(guid=b'g' * 16, secret=b's' * 16)
+SUCCESS = ttypes.TStatus(statusCode=ttypes.TStatusCode.SUCCESS_STATUS)
+OPEN_SESSION_REPLY = _thrift_reply('OpenSession', TCLIService.OpenSession_result(success=ttypes.TOpenSessionResp(
+    status=SUCCESS,
+    serverProtocolVersion=ttypes.TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V6,
+    sessionHandle=ttypes.TSessionHandle(sessionId=HANDLE_ID),
+)))
+CANCEL_REPLY = _thrift_reply(
+    'CancelOperation', TCLIService.CancelOperation_result(success=ttypes.TCancelOperationResp(status=SUCCESS)))
+OPERATION_HANDLE = ttypes.TOperationHandle(
+    operationId=HANDLE_ID, operationType=ttypes.TOperationType.EXECUTE_STATEMENT, hasResultSet=True)
 
 
 def _credentials(**overrides):
@@ -75,22 +102,24 @@ def _closing_server(test, reply):
 
 
 def _transport(test, url, request_timeout=5, fetch_timeout=5):
-    transport = IometeHttpClient(url, request_timeout, fetch_timeout)
+    transport = IometeHttpClient(url, 'user1', 'abc123', request_timeout, fetch_timeout)
     test.addCleanup(lambda: transport.isOpen() and transport.close())
     return transport
 
 
 def _http_server(test, status, body=b'error page'):
     requests = []
+    reply = status if callable(status) else lambda request: (status, body)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            requests.append(self.path)
-            self.rfile.read(int(self.headers['Content-Length']))
-            self.send_response(status)
-            self.send_header('Content-Length', str(len(body)))
+            request = self.rfile.read(int(self.headers['Content-Length']))
+            requests.append((request, self.headers))
+            reply_status, reply_body = reply(request)
+            self.send_response(reply_status)
+            self.send_header('Content-Length', str(len(reply_body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(reply_body)
 
         def log_message(self, *args):
             pass
@@ -157,7 +186,7 @@ class TestIometeHttpClient(unittest.TestCase):
         self.assertLess(len(str(ctx.exception)), 1100)
 
     def test_fetchall_uses_fetch_timeout_and_restores_request_timeout(self):
-        transport = IometeHttpClient('https://h:443/x', 120, 3600)
+        transport = IometeHttpClient('https://h:443/x', 'user1', 'abc123', 120, 3600)
         seen = []
         cursor = mock.Mock()
         cursor.fetchall.side_effect = lambda: seen.append(transport._timeout_name) or [(1,)]
@@ -174,10 +203,42 @@ class TestIometeHttpClient(unittest.TestCase):
         self.assertEqual(transport._timeout_name, 'request_timeout')
 
 
-class TestPyhiveConnectionWrapperClose(unittest.TestCase):
+class TestPyhiveConnectionWrapperCleanup(unittest.TestCase):
+
+    def _wrapper(self, test_transport):
+        cursor = mock.Mock(_operationHandle=OPERATION_HANDLE)
+        wrapper = PyhiveConnectionWrapper(mock.Mock(cursor=mock.Mock(return_value=cursor)), test_transport)
+        wrapper.cursor()
+        return wrapper, cursor
+
+    def test_cancel_uses_its_own_transport(self):
+        port, requests = _http_server(self, 200, CANCEL_REPLY)
+        transport = _transport(self, f"http://127.0.0.1:{port}/x")
+        wrapper, cursor = self._wrapper(transport)
+
+        wrapper.cancel()
+
+        cursor.cancel.assert_not_called()
+        self.assertFalse(transport.isOpen())
+        [(request, headers)] = requests
+        self.assertIn(b'CancelOperation', request)
+        self.assertEqual(headers['Authorization'], 'Basic ' + base64.b64encode(b'user1:abc123').decode())
+
+    def test_cancel_during_fetch_uses_request_timeout(self):
+        transport = _transport(self, f"http://127.0.0.1:{_silent_server(self)}/x", request_timeout=0.2)
+        transport.use_timeout('fetch_timeout')
+        wrapper, _ = self._wrapper(transport)
+
+        start = time.monotonic()
+        wrapper.cancel()
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(transport._timeout_name, 'fetch_timeout')
 
     def test_close_is_best_effort_after_transport_errors(self):
-        errors = [EOFError(), HttpStatusError(502, 'Bad Gateway', ''), TimeoutError('No reply')]
+        errors = [
+            EOFError(), HttpStatusError(502, 'Bad Gateway', ''), TimeoutError('No reply'),
+            OperationalError('Invalid OperationHandle'),
+        ]
         for error in errors:
             with self.subTest(error=error):
                 transport = mock.Mock()
@@ -234,6 +295,25 @@ class TestOpen(unittest.TestCase):
                 message, sleeps = self._open(port, connect_retries=2, retry_all=True)
                 self.assertRegex(message, pattern.format(url.format(port)))
                 self.assertEqual((len(requests), sleeps), (attempts, attempts - 1))
+
+    def test_open_does_not_retry_once_a_session_may_be_open(self):
+        def reply(request):
+            return (200, OPEN_SESSION_REPLY) if b'OpenSession' in request else (502, b'bad gateway')
+
+        port, requests = _http_server(self, reply)
+        message, sleeps = self._open(port, connect_retries=2, retry_all=True)
+        self.assertIn('is not ready or unreachable (HTTP 502)', message)
+        self.assertEqual((len(requests), sleeps), (2, 0))
+
+    def test_open_keeps_the_cause_of_an_unknown_error_after_retries(self):
+        with mock.patch('dbt.adapters.iomete.connections.hive.connect', side_effect=OSError('No route to host')):
+            message, sleeps = self._open(1, connect_retries=1, retry_all=True)
+        self.assertEqual(sleeps, 1)
+        self.assertIn(
+            'Failed to connect to http://127.0.0.1:1/data-plane/dp/lakehouse/lh (OSError: No route to host). '
+            'Make sure host, port, protocol (https/http) is correct!',
+            message,
+        )
 
     def test_open_without_retries_fails_on_first_502(self):
         port, requests = _http_server(self, 502)

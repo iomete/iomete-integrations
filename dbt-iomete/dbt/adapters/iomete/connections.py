@@ -9,8 +9,10 @@ from dbt_common.exceptions import DbtRuntimeError, DbtDatabaseError
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.utils.encoding import DECIMALS
 
+from TCLIService import TCLIService, ttypes
 from TCLIService.ttypes import TOperationState as ThriftState
 from pyhive import hive
+from thrift.protocol.TBinaryProtocol import TBinaryProtocol
 from thrift.transport.THttpClient import THttpClient
 
 from datetime import datetime
@@ -108,19 +110,24 @@ class HttpStatusError(Exception):
 
 
 TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPException, HttpStatusError)
-CLEANUP_ERRORS = (EnvironmentError,) + TRANSPORT_ERRORS
 
 
 class IometeHttpClient(THttpClient):
-    def __init__(self, url, request_timeout, fetch_timeout):
+    def __init__(self, url, user, token, request_timeout, fetch_timeout):
         ssl_context = None
         if url.startswith('https:'):
             ssl_context = ssl.create_default_context()
             ssl_context.check_hostname = False
             ssl_context.verify_mode = ssl.CERT_NONE
         super().__init__(url, ssl_context=ssl_context)
+        self._args = (url, user, token, request_timeout, fetch_timeout)
+        hive.Connection._set_authorization_header(self, user, token)
         self._timeouts = {'request_timeout': request_timeout, 'fetch_timeout': fetch_timeout}
         self.use_timeout('request_timeout')
+        self.got_ok_reply = False
+
+    def clone(self):
+        return IometeHttpClient(*self._args)
 
     def use_timeout(self, name):
         self._timeout_name = name
@@ -141,6 +148,7 @@ class IometeHttpClient(THttpClient):
             except (OSError, http.client.HTTPException):
                 body = ''
             raise HttpStatusError(self.code, self.message, ' '.join(body.split()))
+        self.got_ok_reply = True
 
     def read(self, sz):
         try:
@@ -164,15 +172,19 @@ class PyhiveConnectionWrapper(object):
         return self
 
     def cancel(self):
-        if self._cursor:
-            # Handle bad response in the pyhive lib when
-            # the connection is cancelled
-            try:
-                self._cursor.cancel()
-            except CLEANUP_ERRORS as exc:
-                logger.debug(
-                    "Exception while cancelling query: {}".format(exc)
-                )
+        if self._cursor is None or self._cursor._operationHandle is None:
+            return
+        # Runs on another thread while the worker may be mid-request on self._transport.
+        transport = self._transport.clone()
+        client = TCLIService.Client(TBinaryProtocol(transport))
+        try:
+            transport.open()
+            request = ttypes.TCancelOperationReq(operationHandle=self._cursor._operationHandle)
+            hive._check_status(client.CancelOperation(request))
+        except Exception as exc:
+            logger.debug("Exception while cancelling query: {}".format(exc))
+        finally:
+            transport.close()
 
     def close(self):
         if self._cursor:
@@ -180,15 +192,16 @@ class PyhiveConnectionWrapper(object):
             # the connection is cancelled
             try:
                 self._cursor.close()
-            except CLEANUP_ERRORS as exc:
+            except Exception as exc:
                 logger.debug(
                     "Exception while closing cursor: {}".format(exc)
                 )
         try:
             self.handle.close()
-        except CLEANUP_ERRORS as exc:
+        except Exception as exc:
             logger.debug("Exception while closing session: {}".format(exc))
-            self._transport.close()
+            if self._transport.isOpen():
+                self._transport.close()
 
     def rollback(self, *args, **kwargs):
         pass
@@ -350,10 +363,12 @@ class SparkConnectionManager(SQLConnectionManager):
         creds = connection.credentials
 
         for i in range(1 + creds.connect_retries):
+            transport = None
+
             try:
                 cls.validate_creds(creds, ['host', 'port', 'user', 'token', 'lakehouse', 'dataplane'])
-                transport = IometeHttpClient(creds.lakehouse_url, creds.request_timeout, creds.fetch_timeout)
-                hive.Connection._set_authorization_header(transport, creds.user, creds.token)
+                transport = IometeHttpClient(
+                    creds.lakehouse_url, creds.user, creds.token, creds.request_timeout, creds.fetch_timeout)
                 conn = hive.connect(
                     database=creds.database,
                     username=creds.user,
@@ -365,10 +380,15 @@ class SparkConnectionManager(SQLConnectionManager):
             except Exception as e:
                 exc = e
                 error_msg, retryable = _connect_error(e, creds.lakehouse_url)
+
                 if error_msg and not retryable:
                     raise FailedToConnectError(error_msg) from e
+
+                session_may_exist = transport is not None and transport.got_ok_reply
+                can_retry = i < creds.connect_retries and not session_may_exist
                 retryable_message = error_msg or _is_retryable_error(e)
-                if retryable_message and i < creds.connect_retries:
+
+                if retryable_message and can_retry:
                     msg = (
                         f"Warning: {retryable_message}\n\tRetrying in "
                         f"{creds.connect_timeout} seconds "
@@ -376,7 +396,7 @@ class SparkConnectionManager(SQLConnectionManager):
                     )
                     logger.warning(msg)
                     time.sleep(creds.connect_timeout)
-                elif creds.retry_all and i < creds.connect_retries:
+                elif creds.retry_all and can_retry:
                     msg = (
                         f"Warning: {getattr(exc, 'message', 'No message')}, "
                         f"retrying due to 'retry_all' configuration "
@@ -390,7 +410,8 @@ class SparkConnectionManager(SQLConnectionManager):
                     raise FailedToConnectError(
                         error_msg
                         or _server_error_message(e)
-                        or 'Failed to connect! Make sure host, port, protocol (https/http) is correct!'
+                        or f"Failed to connect to {creds.lakehouse_url} ({_describe(e)}). "
+                        "Make sure host, port, protocol (https/http) is correct!"
                     ) from e
 
         connection.handle = handle
