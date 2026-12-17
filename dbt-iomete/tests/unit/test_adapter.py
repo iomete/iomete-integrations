@@ -11,6 +11,7 @@ from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.context import set_invocation_context
 from dbt.adapters.iomete import SparkAdapter
 from dbt.adapters.iomete.connections import HttpStatusError, SparkConnectionManager
+from dbt.adapters.iomete.impl import _error_contains
 from pyhive.exc import OperationalError
 from TCLIService.ttypes import TOpenSessionResp, TStatus, TStatusCode
 from .utils import config_from_parts_or_dicts
@@ -233,6 +234,12 @@ class TestSparkAdapter(unittest.TestCase):
         with mock.patch.object(adapter, 'execute_macro', side_effect=error):
             with self.assertRaises(DbtRuntimeError):
                 adapter.list_relations_without_caching(schema_relation)
+
+    def test_error_contains_stops_on_cyclic_causes(self):
+        error = DbtRuntimeError('[SCHEMA_NOT_FOUND] analytics')
+        other = ValueError()
+        error.__context__, other.__context__ = other, error
+        self.assertTrue(_error_contains(error, ('SCHEMA_NOT_FOUND',)))
 
     def test_list_relations_reraises_other_errors(self):
         set_invocation_context({})

@@ -83,12 +83,12 @@ A `SELECT` in a hook that fails while running, such as
 ```
 
 `connect_retries` is how many times dbt tries again when it cannot open a connection
-because the lakehouse is not ready (for example still starting) or does not answer. It
-defaults to `0`. `connect_timeout` is the number of seconds dbt waits between those
-attempts. Despite its name, it is not a network timeout. It defaults to `120`. Set
-`retry_all: true` to retry on other errors as well. dbt never retries a rejected login
-(HTTP 401 or 403), a lakehouse that was not found (HTTP 404), or other HTTP errors, because
-trying again cannot fix them.
+because the lakehouse is not ready (HTTP 502, 503 or 504, for example while it starts) or
+does not answer. It defaults to `0`. `connect_timeout` is the number of seconds dbt waits
+between those attempts. Despite its name, it is not a network timeout. It defaults to
+`120`. Set `retry_all: true` to also retry errors that are not HTTP errors. dbt never
+retries any other HTTP error, such as a rejected login (HTTP 401 or 403) or a lakehouse
+that was not found (HTTP 404), because trying again cannot fix it.
 
 `request_timeout` is how many seconds dbt waits for the lakehouse to answer a single
 request before it fails with an error. It defaults to `120`. `fetch_timeout` does the same
