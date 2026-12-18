@@ -1,6 +1,6 @@
 [project]
 name = "iomete-airflow-plugin"
-version = "4.0.0"
+version = "4.0.1"
 description = "An Airflow plugin for interacting with IOMETE platform."
 authors = [
     {name = "IOMETE"}
@@ -21,6 +21,7 @@ dependencies = [
     "python-multipart (>=0.0.31)", # CVE-2026-42561 (IE-557)
     "certifi (>=2026.10.19)",      # GHSA-6q48-6c7w-9gw2 (ENG-17929)
     "dnspython (>=2.9.0)",         # CVE-2026-114605 (ENG-17930)
+    "opentelemetry-api (>=1.45.2)", # CVE-2026-126360 (ENG-18274)
 ]
 
 [tool.poetry.plugins."airflow.plugins"]
