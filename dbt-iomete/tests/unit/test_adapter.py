@@ -391,6 +391,16 @@ class TestGetProvider(unittest.TestCase):
                     'get_columns_in_relation_raw', kwargs={'relation': self.relation}
                 )
 
+    def test_get_provider_ignores_a_column_named_provider(self):
+        self.execute_macro.return_value = _describe_rows([
+            ['Provider', 'string', None],
+            ['', '', None],
+            ['# Detailed Table Information', '', None],
+            ['Provider', 'iceberg', None],
+        ])
+
+        self.assertEqual(self.adapter.get_provider(self.relation), 'iceberg')
+
     def test_get_provider_raises_the_describe_error(self):
         self.execute_macro.side_effect = DbtRuntimeError('TABLE_OR_VIEW_NOT_FOUND')
         with self.assertRaisesRegex(DbtRuntimeError, 'TABLE_OR_VIEW_NOT_FOUND'):

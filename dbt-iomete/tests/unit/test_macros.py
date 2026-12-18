@@ -572,11 +572,17 @@ class TestTableMaterialization(unittest.TestCase):
         self.described = []
         self.dropped = []
         self.config = {}
+        self.events = []
 
         def statement(name, language=None, caller=None):
             return caller()
 
+        def run_hooks(hooks):
+            self.events.append(hooks)
+            return ''
+
         def get_provider(relation):
+            self.events.append('describe')
             self.described.append(relation)
             if isinstance(self.provider, Exception):
                 raise self.provider
@@ -593,9 +599,9 @@ class TestTableMaterialization(unittest.TestCase):
                                        get_provider=get_provider,
                                        drop_relation=self.dropped.append),
             'api': SimpleNamespace(Relation=SimpleNamespace(create=lambda **kwargs: 'my_table')),
-            'run_hooks': lambda hooks: '',
-            'pre_hooks': [],
-            'post_hooks': [],
+            'run_hooks': run_hooks,
+            'pre_hooks': 'pre_hooks',
+            'post_hooks': 'post_hooks',
             'statement': statement,
             'create_table_as': lambda temporary, relation, compiled_code, language: '',
             'compiled_code': 'select 1',
@@ -616,6 +622,11 @@ class TestTableMaterialization(unittest.TestCase):
         self.provider = 'parquet'
 
         self.assertTrue(self._drops_old_relation())
+
+    def test_existing_format_is_read_before_pre_hooks(self):
+        self._drops_old_relation()
+
+        self.assertEqual(self.events, ['describe', 'pre_hooks', 'post_hooks'])
 
     def test_existing_view_is_dropped_without_describe(self):
         self.assertTrue(self._drops_old_relation(is_table=False))
