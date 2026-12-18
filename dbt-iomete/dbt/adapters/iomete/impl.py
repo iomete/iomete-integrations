@@ -162,8 +162,12 @@ class SparkAdapter(SQLAdapter):
 
     @staticmethod
     def _get_provider_from_describe(raw_rows: AttrDict) -> Optional[str]:
-        for row in raw_rows[SparkAdapter.find_table_information_separator(raw_rows):]:
-            if (row["col_name"] or "").strip() == "Provider":
+        in_details = False
+        for row in raw_rows:
+            col_name = (row["col_name"] or "").strip()
+            if col_name == "# Detailed Table Information":
+                in_details = True
+            elif in_details and col_name == "Provider":
                 data_type = row["data_type"]
                 return data_type.strip().lower() if data_type else None
         return None
