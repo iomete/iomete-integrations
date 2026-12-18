@@ -561,6 +561,155 @@ class TestRemovedColumnsValidation(unittest.TestCase):
                 self.assertIsNone(self._validate(on_schema_change, ['id', 'keep_col']))
 
 
+class TestSyncColumnSchemas(unittest.TestCase):
+    """sync_all_columns changes types, then adds, then drops; Iceberg decides which type changes are allowed."""
+
+    def setUp(self):
+        from dbt.adapters.iomete import SparkColumn
+        self.column = SparkColumn
+
+        jinja_env = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                                extensions=['jinja2.ext.do', ])
+        self.statements = []
+        self.spark_major_version = mock.Mock(return_value=3)
+
+        def alter_relation_add_remove_columns(relation, add_columns, remove_columns):
+            if add_columns:
+                self.statements.append(('add', [c.name for c in add_columns]))
+            if remove_columns:
+                self.statements.append(('drop', [c.name for c in remove_columns]))
+
+        self.template = jinja_env.get_template(
+            'materializations/incremental/on_schema_change.sql',
+            globals={
+                'adapter': SimpleNamespace(quote=lambda name: f'`{name}`',
+                                           spark_major_version=self.spark_major_version),
+                'log': lambda message: '',
+                'run_query': lambda sql: self.statements.append(_squash(sql)),
+                'alter_relation_add_remove_columns': alter_relation_add_remove_columns,
+                'alter_column_type': lambda relation, name, new_type: self.statements.append(
+                    ('type', name, new_type)),
+            })
+
+    def _sync(self, on_schema_change, target, source):
+        """`target` and `source` map column name to type; the dict is built as dbt-core builds it."""
+        target_columns = [self.column(column=name, dtype=dtype) for name, dtype in target.items()]
+        self.template.module.iomete__sync_column_schemas(on_schema_change, 'my_target', {
+            'source_not_in_target': [self.column(column=name, dtype=dtype)
+                                     for name, dtype in source.items() if name not in target],
+            'target_not_in_source': [c for c in target_columns if c.name not in source],
+            'new_target_types': [{'column_name': name, 'new_type': source[name]}
+                                 for name in target if name in source and source[name] != target[name]],
+            'target_columns': target_columns,
+        })
+
+    def test_changes_types_then_adds_then_drops(self):
+        self._sync('sync_all_columns',
+                   target={'id': 'int', 'x': 'int', 'gone': 'string'},
+                   source={'id': 'int', 'x': 'string', 'new': 'int'})
+
+        self.assertEqual(self.statements, [('type', 'x', 'string'), ('add', ['new']), ('drop', ['gone'])])
+
+    def test_one_type_change_does_not_read_the_spark_version(self):
+        self._sync('sync_all_columns', target={'id': 'int', 'x': 'int'}, source={'id': 'int', 'x': 'bigint'})
+
+        self.assertEqual(self.statements, [('type', 'x', 'bigint')])
+        self.spark_major_version.assert_not_called()
+
+    def test_spark_3_changes_each_type_in_its_own_statement(self):
+        self._sync('sync_all_columns',
+                   target={'id': 'int', 'x': 'int', 'y': 'int', 'gone': 'string'},
+                   source={'id': 'int', 'x': 'bigint', 'y': 'string', 'new': 'int'})
+
+        self.assertEqual(self.statements, [
+            ('type', 'x', 'bigint'),
+            ('type', 'y', 'string'),
+            ('add', ['new']),
+            ('drop', ['gone']),
+        ])
+
+    def test_spark_4_changes_all_types_in_one_statement(self):
+        self.spark_major_version.return_value = 4
+
+        self._sync('sync_all_columns',
+                   target={'id': 'int', 'x': 'int', 'y': 'int', 'gone': 'string'},
+                   source={'id': 'int', 'x': 'bigint', 'y': 'string', 'new': 'int'})
+
+        self.assertEqual(self.statements, [
+            'alter table my_target alter column `x` type bigint, `y` type string',
+            ('add', ['new']),
+            ('drop', ['gone']),
+        ])
+
+    def test_spark_version_failure_fails_before_any_alter(self):
+        self.spark_major_version.side_effect = RuntimeError('Could not read the Spark version')
+
+        with self.assertRaisesRegex(RuntimeError, 'Could not read the Spark version'):
+            self._sync('sync_all_columns',
+                       target={'id': 'int', 'x': 'int', 'y': 'int', 'gone': 'string'},
+                       source={'id': 'int', 'x': 'bigint', 'y': 'string', 'new': 'int'})
+
+        self.assertEqual(self.statements, [])
+
+    def test_append_new_columns_only_adds_columns(self):
+        self._sync('append_new_columns',
+                   target={'id': 'int', 'x': 'int', 'y': 'int', 'gone': 'string'},
+                   source={'id': 'int', 'x': 'string', 'y': 'string', 'new': 'int'})
+
+        self.assertEqual(self.statements, [('add', ['new'])])
+        self.spark_major_version.assert_not_called()
+
+    def test_column_renamed_only_by_case_is_neither_added_nor_dropped(self):
+        for on_schema_change in ['sync_all_columns', 'append_new_columns']:
+            with self.subTest(on_schema_change=on_schema_change):
+                self.statements.clear()
+
+                self._sync(on_schema_change,
+                           target={'id': 'int', 'x': 'int', 'gone': 'string'},
+                           source={'ID': 'int', 'x': 'int', 'new': 'int'})
+
+                expected = [('add', ['new'])]
+                if on_schema_change == 'sync_all_columns':
+                    expected.append(('drop', ['gone']))
+                self.assertEqual(self.statements, expected)
+
+    def test_column_renamed_only_by_case_keeps_its_type_change(self):
+        self._sync('sync_all_columns', target={'id': 'int', 'x': 'int'}, source={'id': 'int', 'X': 'bigint'})
+
+        self.assertEqual(self.statements, [('type', 'x', 'bigint')])
+
+    def test_append_new_columns_ignores_the_type_of_a_column_renamed_only_by_case(self):
+        self._sync('append_new_columns', target={'id': 'int', 'x': 'int'}, source={'id': 'int', 'X': 'bigint'})
+
+        self.assertEqual(self.statements, [])
+
+
+class TestAlterColumnsQuoting(unittest.TestCase):
+    """Column names are quoted, so a name like `line.total` is not read as a nested field."""
+
+    def setUp(self):
+        from dbt.adapters.iomete import SparkColumn
+        self.column = SparkColumn
+        self.statements = []
+        template = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                               extensions=['jinja2.ext.do', ]).get_template('adapters.sql', globals={
+                                   'adapter': SimpleNamespace(quote=lambda name: f'`{name}`'),
+                                   'run_query': lambda sql: self.statements.append(_squash(sql)),
+                               })
+        self.alter = template.module.iomete__alter_relation_add_remove_columns
+
+    def test_add_and_drop_quote_column_names(self):
+        relation = mock.MagicMock(type='table')
+        relation.__str__.return_value = 'my_table'
+
+        self.alter(relation, [self.column(column='line.total', dtype='int')], [self.column(column='order', dtype='string')])
+
+        self.assertEqual(self.statements, [
+            'alter table my_table drop column `order`',
+            'alter table my_table add columns `line.total` int',
+        ])
+
+
 class TestSnapshotMergeMacro(unittest.TestCase):
     """dbt 1.9+ snapshot configs: snapshot_meta_column_names and dbt_valid_to_current."""
 

@@ -254,7 +254,7 @@
 
 {% macro iomete__alter_column_type(relation, column_name, new_column_type) -%}
   {% call statement('alter_column_type') %}
-    alter table {{ relation }} alter column {{ column_name }} type {{ new_column_type }};
+    alter table {{ relation }} alter column {{ adapter.quote(column_name) }} type {{ new_column_type }};
   {% endcall %}
 {% endmacro %}
 
@@ -265,7 +265,7 @@
         {% set sql -%}
             alter {{ relation.type }} {{ relation }} drop column
             {% for column in remove_columns %}
-               {{ column.name }}{{ ',' if not loop.last }}
+               {{ adapter.quote(column.name) }}{{ ',' if not loop.last }}
             {% endfor %}
         {%- endset -%}
 
@@ -283,7 +283,7 @@
 
            {% if add_columns %} add columns {% endif %}
                 {% for column in add_columns %}
-                   {{ column.name }} {{ column.data_type }}{{ ',' if not loop.last }}
+                   {{ adapter.quote(column.name) }} {{ column.data_type }}{{ ',' if not loop.last }}
                 {% endfor %}
 
       {%- endset -%}

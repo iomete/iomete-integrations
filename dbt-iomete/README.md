@@ -147,10 +147,20 @@ To keep the column and write `NULL` to it for new rows, set `append_new_columns`
 Use `sync_all_columns` to drop the column from the table instead, or run the model with
 `--full-refresh` to rebuild the table.
 
-With `ignore`, column names match regardless of case, as they do in Spark by default, so a
-model that renames `id` to `ID` keeps writing to `id`. Incremental models do not support
-`spark.sql.caseSensitive` set to `true`: a column renamed only by case then fails the run,
-and with `delete+insert` only after the delete has run.
+`sync_all_columns` also changes column types. Iceberg allows only some type changes, such as
+`int` to `bigint`, `float` to `double` or a larger `decimal` precision. Any other change, such
+as `int` to `string`, fails the run with Iceberg's error. Types are changed before columns are
+added or dropped, so a refused change leaves the columns as they were. On Spark 4, all type
+changes of a run go in one statement, so they all apply or none do. On Spark 3.5, each type
+change runs on its own, so changes made before the refused one stay. To make a change Iceberg
+refuses, run the model with `--full-refresh`, or cast the column in the model to its current
+type.
+
+With `ignore`, `append_new_columns` and `sync_all_columns`, column names match regardless of
+case, as they do in Spark by default, so a model that renames `id` to `ID` keeps writing to
+`id`. Incremental models do not support `spark.sql.caseSensitive` set to `true`: a column
+renamed only by case then fails the run, and with `delete+insert` only after the delete has
+run.
 
 ### Snapshots
 

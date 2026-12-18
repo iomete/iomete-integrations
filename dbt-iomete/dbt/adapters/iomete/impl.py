@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any, Union, Iterable, Type
@@ -76,6 +77,8 @@ class SparkAdapter(SQLAdapter):
     Column = SparkColumn
     ConnectionManager = SparkConnectionManager
     AdapterSpecificConfigs = SparkConfig
+
+    _spark_major_version: Optional[int] = None
 
     @classmethod
     def date_function(cls) -> str:
@@ -171,6 +174,24 @@ class SparkAdapter(SQLAdapter):
                 data_type = row["data_type"]
                 return data_type.strip().lower() if data_type else None
         return None
+
+    @available.parse(lambda *a, **k: 0)
+    def spark_major_version(self) -> int:
+        if self._spark_major_version is None:
+            try:
+                _, table = self.execute("select version()", fetch=True)
+            except Exception as e:
+                raise DbtRuntimeError(f"Could not read the Spark version with `select version()`: {e}") from e
+
+            version = str(table.rows[0][0]) if table.rows else None
+            match = re.match(r"(\d+)\.", version or "")
+
+            if not match:
+                raise DbtRuntimeError(f"Could not parse the Spark version from `select version()`: {version!r}")
+
+            self._spark_major_version = int(match.group(1))
+
+        return self._spark_major_version
 
     def get_relation(
             self, database: str, schema: str, identifier: str
