@@ -11,7 +11,8 @@ from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.context import set_invocation_context
 from dbt_common.utils.executor import MultiThreadedExecutor, SingleThreadedExecutor
 from dbt.adapters.iomete import SparkAdapter
-from dbt.adapters.iomete.connections import SparkConnectionManager
+from dbt.adapters.iomete.connections import HttpStatusError, SparkConnectionManager
+from dbt.adapters.iomete.impl import _error_contains
 from pyhive.exc import OperationalError
 from TCLIService.ttypes import TOpenSessionResp, TStatus, TStatusCode
 from .utils import config_from_parts_or_dicts
@@ -288,6 +289,25 @@ class TestSparkAdapter(unittest.TestCase):
             with self.subTest(message=message), \
                     mock.patch.object(adapter, 'execute_macro', side_effect=DbtRuntimeError(message)):
                 self.assertEqual(adapter.list_relations_without_caching(schema_relation), [])
+
+    def test_list_relations_reraises_transport_errors_mentioning_missing_schema(self):
+        config = self._get_target_http(self.project_cfg)
+        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        schema_relation = adapter.Relation.create(schema='analytics')
+
+        cause = HttpStatusError(500, 'Internal Server Error', '[SCHEMA_NOT_FOUND] analytics')
+        error = DbtRuntimeError(f"Lost connection ({cause})")
+        error.__context__ = DbtRuntimeError(str(cause))
+        error.__context__.__cause__ = cause
+        with mock.patch.object(adapter, 'execute_macro', side_effect=error):
+            with self.assertRaises(DbtRuntimeError):
+                adapter.list_relations_without_caching(schema_relation)
+
+    def test_error_contains_stops_on_cyclic_causes(self):
+        error = DbtRuntimeError('[SCHEMA_NOT_FOUND] analytics')
+        other = ValueError()
+        error.__context__, other.__context__ = other, error
+        self.assertTrue(_error_contains(error, ('SCHEMA_NOT_FOUND',)))
 
     def test_list_relations_reraises_other_errors(self):
         set_invocation_context({})

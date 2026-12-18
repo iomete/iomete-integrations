@@ -10,6 +10,9 @@
 - Fixed failed snapshots leaving a `<snapshot>__dbt_tmp` view in the target schema. Views left by earlier versions are not removed; drop them manually.
 - Fixed dbt unit tests failing to create their temporary view.
 - Documented that every snapshot run creates an Iceberg table snapshot, and how to clean them up.
+- Fixed dbt hanging forever when the lakehouse stops answering, for example after a short network drop or when a server accepts the connection but never replies. dbt now fails with an error that names the timeout it hit. Two new profile settings set how long dbt waits for a single answer: `request_timeout` (default 120 seconds) and `fetch_timeout` (default 3600 seconds), which applies only while fetching query results. Neither limits how long a query may run; see the README.
+- Fixed connection errors always showing `Failed to connect. Make sure lakehouse is in non-terminated state and credentials (user/password) are correct`, whatever the cause. dbt now says whether authentication failed (HTTP 401/403), the lakehouse was not found at the configured lakehouse and dataplane (HTTP 404), the lakehouse is not ready yet, for example still starting (HTTP 502/503/504), or it did not answer. Any other HTTP error shows its status and the start of the response body. A lakehouse that is not ready or does not answer is retried under `connect_retries`.
+- Fixed an empty error message when the connection to the lakehouse was lost while a query ran, for example when the driver restarted or ran out of memory. The error now names the lakehouse and the cause.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.
