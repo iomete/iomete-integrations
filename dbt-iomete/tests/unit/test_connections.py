@@ -42,6 +42,10 @@ OPEN_SESSION_REPLY = _thrift_reply('OpenSession', TCLIService.OpenSession_result
     serverProtocolVersion=ttypes.TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V6,
     sessionHandle=ttypes.TSessionHandle(sessionId=HANDLE_ID),
 )))
+OPEN_SESSION_REJECTED_REPLY = _thrift_reply('OpenSession', TCLIService.OpenSession_result(success=ttypes.TOpenSessionResp(
+    status=ttypes.TStatus(statusCode=ttypes.TStatusCode.ERROR_STATUS, errorMessage='temporarily unavailable'),
+    serverProtocolVersion=ttypes.TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V6,
+)))
 CANCEL_REPLY = _thrift_reply(
     'CancelOperation', TCLIService.CancelOperation_result(success=ttypes.TCancelOperationResp(status=SUCCESS)))
 OPERATION_HANDLE = ttypes.TOperationHandle(
@@ -306,6 +310,12 @@ class TestOpen(unittest.TestCase):
         self.assertIn('is not ready or unreachable (HTTP 502)', message)
         self.assertEqual((len(requests), sleeps), (2, 0))
 
+    def test_open_retries_a_rejected_open_session_under_retry_all(self):
+        port, requests = _http_server(self, 200, OPEN_SESSION_REJECTED_REPLY)
+        message, sleeps = self._open(port, connect_retries=2, retry_all=True)
+        self.assertIn('Failed to connect: temporarily unavailable', message)
+        self.assertEqual((len(requests), sleeps), (3, 2))
+
     def test_open_keeps_the_cause_of_an_unknown_error_after_retries(self):
         with mock.patch('dbt.adapters.iomete.connections.hive.connect', side_effect=OSError('No route to host')):
             message, sleeps = self._open(1, connect_retries=1, retry_all=True)
@@ -365,6 +375,7 @@ class TestExceptionHandler(unittest.TestCase):
             (EOFError(), 'EOFError'),
             (TimeoutError('No reply within fetch_timeout (3600s)'), 'TimeoutError: No reply within fetch_timeout (3600s)'),
             (ConnectionResetError('reset'), 'ConnectionResetError: reset'),
+            (OSError('Network is unreachable'), 'OSError: Network is unreachable'),
             (HttpStatusError(502, 'Bad Gateway', 'nginx'), 'HttpStatusError: HTTP 502 Bad Gateway: nginx'),
         ]
         for exc, detail in cases:
@@ -376,22 +387,24 @@ class TestExceptionHandler(unittest.TestCase):
                 )
 
     def test_result_fetch_errors_report_lost_connection(self):
+        errors = [(EOFError(), 'EOFError'), (OSError('Network is unreachable'), 'OSError: Network is unreachable')]
         for attribute in ('description', 'fetchall'):
-            with self.subTest(attribute=attribute):
-                cursor = mock.Mock(description=[('id', 'int')], fetchall=mock.Mock(return_value=[]))
-                if attribute == 'description':
-                    type(cursor).description = mock.PropertyMock(side_effect=EOFError)
-                else:
-                    cursor.fetchall.side_effect = EOFError
-                with mock.patch.object(self.manager, 'add_query', return_value=(None, cursor)), \
-                        mock.patch.object(self.manager, '_add_query_comment', side_effect=lambda sql: sql), \
-                        self.assertRaises(DbtRuntimeError) as ctx:
-                    self.manager.execute('select 1', fetch=True)
-                self.assertEqual(
-                    ctx.exception.msg,
-                    "Lost connection to lakehouse lh while running a query (EOFError). "
-                    "The driver may have restarted or run out of memory.",
-                )
+            for error, detail in errors:
+                with self.subTest(attribute=attribute, error=error):
+                    cursor = mock.Mock(description=[('id', 'int')], fetchall=mock.Mock(return_value=[]))
+                    if attribute == 'description':
+                        type(cursor).description = mock.PropertyMock(side_effect=error)
+                    else:
+                        cursor.fetchall.side_effect = error
+                    with mock.patch.object(self.manager, 'add_query', return_value=(None, cursor)), \
+                            mock.patch.object(self.manager, '_add_query_comment', side_effect=lambda sql: sql), \
+                            self.assertRaises(DbtRuntimeError) as ctx:
+                        self.manager.execute('select 1', fetch=True)
+                    self.assertEqual(
+                        ctx.exception.msg,
+                        f"Lost connection to lakehouse lh while running a query ({detail}). "
+                        "The driver may have restarted or run out of memory.",
+                    )
 
     def test_message_is_never_empty(self):
         self.assertEqual(self._message(ValueError()), 'ValueError')
