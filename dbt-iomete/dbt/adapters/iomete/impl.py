@@ -1,12 +1,12 @@
-from concurrent.futures import Future, as_completed
+from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Union, Iterable, Type, Tuple
+from typing import Optional, List, Dict, Any, Union, Iterable, Type
 import agate
 from dbt.adapters.contracts.connection import AdapterResponse
 from dbt.adapters.contracts.relation import RelationType
 from dbt_common.exceptions import DbtRuntimeError, CompilationError
 
-from dbt.adapters.base import AdapterConfig, PythonJobHelper
+from dbt.adapters.base import AdapterConfig, PythonJobHelper, available
 from dbt.adapters.base.impl import catch_as_completed
 from dbt.adapters.base.relation import AdapterTrackingRelationInfo
 from dbt.adapters.contracts.relation import RelationConfig
@@ -20,7 +20,6 @@ from dbt_common.clients.agate_helper import DEFAULT_TYPE_TESTER
 from dbt_common.utils import AttrDict
 from dbt.adapters.events.logging import AdapterLogger
 from dbt_common.utils import executor
-from dbt_common.utils.executor import HasThreadingConfig
 import sentry_sdk
 
 from dbt.adapters.iomete.__version__ import version as dbt_iomete_version
@@ -43,19 +42,11 @@ SCHEMA_NOT_FOUND_MESSAGES = ("SCHEMA_NOT_FOUND", "NoSuchDatabaseException", "NoS
 
 VIEWS_NOT_SUPPORTED_MESSAGES = ("MISSING_CATALOG_ABILITY.VIEWS", "does not support views")
 TEMP_VIEW_NOT_FOUND_MESSAGES = ("Table or view not found", "NoSuchTableException")
-TABLE_NOT_FOUND_MESSAGES = ("TABLE_OR_VIEW_NOT_FOUND",) + TEMP_VIEW_NOT_FOUND_MESSAGES
 
 
 def _error_contains(error: Exception, messages: Iterable[str]) -> bool:
     error_message = getattr(error, "msg", None) or str(error)
     return any(message in error_message for message in messages)
-
-
-@dataclass
-class _ListRelationsThreadingConfig(HasThreadingConfig):
-    """Shim for dbt's `executor` factory, which sizes its pool from `threads`."""
-    args: Any
-    threads: int
 
 
 sentry_sdk.init(
@@ -144,35 +135,15 @@ class SparkAdapter(SQLAdapter):
         targets = [(view_name, RelationType.View) for view_name in view_names]
         targets.extend([(table_name, RelationType.Table) for table_name in table_names])
 
-        # Never leave an existing relation out: dbt would treat it as missing and recreate it, losing its data.
-        relations: List[SparkRelation] = []
-        with self._list_relations_executor() as tpe:
-            futures: Dict[Future[SparkRelation], Tuple[str, RelationType]] = {
-                tpe.submit_connected(
-                    self, identifier,
-                    self._build_relation_with_columns, schema_relation, identifier, rel_type
-                ): (identifier, rel_type)
-                for identifier, rel_type in targets
-            }
-            for future in as_completed(futures):
-                identifier, rel_type = futures[future]
-                try:
-                    relations.append(future.result())
-                except Exception as e:
-                    if _error_contains(e, TABLE_NOT_FOUND_MESSAGES):
-                        continue
-                    logger.warning(
-                        f"Could not describe relation '{schema_relation}.{identifier}' "
-                        f"while listing schema, keeping it with unknown details: {e}"
-                    )
-                    relations.append(self.Relation.create(
-                        database=schema_relation.database,
-                        schema=schema_relation.schema,
-                        identifier=identifier,
-                        type=rel_type,
-                    ))
-
-        return relations
+        return [
+            self.Relation.create(
+                database=schema_relation.database,
+                schema=schema_relation.schema,
+                identifier=identifier,
+                type=rel_type,
+            )
+            for identifier, rel_type in targets
+        ]
 
     def _list_views(self, schema_relation: SparkRelation) -> List[Any]:
         try:
@@ -182,42 +153,21 @@ class SparkAdapter(SQLAdapter):
                 return []
             raise
 
-    def _list_relations_executor(self):
-        threading_config = _ListRelationsThreadingConfig(
-            args=self.config.args,
-            threads=self.config.credentials.list_relations_threads,
-        )
-        return executor(threading_config)
-
-    def _build_relation_with_columns(
-            self, schema_relation: SparkRelation, identifier: str, rel_type: RelationType
-    ) -> SparkRelation:
-        relation = self.Relation.create(
-            database=schema_relation.database,
-            schema=schema_relation.schema,
-            identifier=identifier,
-            type=rel_type,
-        )
-        raw_rows: AttrDict = self.execute_macro(
+    @available
+    def get_provider(self, relation: SparkRelation) -> Optional[str]:
+        rows: AttrDict = self.execute_macro(
             GET_COLUMNS_IN_RELATION_RAW_MACRO_NAME, kwargs={"relation": relation}
         )
-        columns = self.parse_describe_extended(relation, raw_rows)
-        provider = self._get_provider_from_describe(raw_rows)
-
-        return self.Relation.create(
-            database=schema_relation.database,
-            schema=schema_relation.schema,
-            identifier=identifier,
-            type=rel_type,
-            provider=provider,
-            is_iceberg=provider == "iceberg",
-            table_fields=columns,
-        )
+        return self._get_provider_from_describe(rows)
 
     @staticmethod
     def _get_provider_from_describe(raw_rows: AttrDict) -> Optional[str]:
+        in_details = False
         for row in raw_rows:
-            if (row["col_name"] or "").strip() == "Provider":
+            col_name = (row["col_name"] or "").strip()
+            if col_name == "# Detailed Table Information":
+                in_details = True
+            elif in_details and col_name == "Provider":
                 data_type = row["data_type"]
                 return data_type.strip().lower() if data_type else None
         return None
@@ -313,8 +263,6 @@ class SparkAdapter(SQLAdapter):
             try:
                 columns.extend(self._get_columns_for_catalog(relation))
             except DbtRuntimeError as e:
-                if relation.table_fields is not None:
-                    raise
                 logger.warning(f"Leaving the columns of '{relation}' out of the catalog: {e}")
         return agate.Table.from_object(
             columns, column_types=DEFAULT_TYPE_TESTER
