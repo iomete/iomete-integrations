@@ -1,5 +1,3 @@
-from typing import Optional
-
 from dataclasses import dataclass, field
 
 from dbt.adapters.base.relation import BaseRelation, Policy
@@ -23,7 +21,3 @@ class SparkRelation(BaseRelation):
     quote_policy: SparkIncludePolicy = field(default_factory=lambda: SparkQuotePolicy())
     include_policy: SparkIncludePolicy = field(default_factory=lambda: SparkIncludePolicy())
     quote_character: str = '`'
-    provider: Optional[str] = None
-    is_iceberg: Optional[bool] = None
-    describe_table_rows: str = None
-    table_fields: list = None

@@ -91,12 +91,7 @@
   {% endif %}
 
   {%- if target_relation_exists -%}
-    {%- if target_relation.is_table and target_relation.table_fields is none -%}
-      {% set unknown_format_msg -%}
-        Could not read the details of the existing table {{ model.database }}.{{ model.schema }}.{{ target_table }} while listing the schema (see the warning above). Re-run dbt.
-      {%- endset %}
-      {% do exceptions.raise_compiler_error(unknown_format_msg) %}
-    {%- elif target_relation.provider not in ['iceberg'] -%}
+    {%- if adapter.get_provider(target_relation) not in ['iceberg'] -%}
       {% set invalid_format_msg -%}
         The existing table {{ model.database }}.{{ model.schema }}.{{ target_table }} is in another format than 'iceberg'
       {%- endset %}
