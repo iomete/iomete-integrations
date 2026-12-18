@@ -510,7 +510,13 @@ class TestSnapshotTargetValidation(unittest.TestCase):
         jinja_env = get_environment()
         jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
 
-        self.target_relation = mock.Mock(is_table=True, provider='iceberg', table_fields=[])
+        self.provider = 'iceberg'
+
+        def get_provider(relation):
+            if isinstance(self.provider, Exception):
+                raise self.provider
+            return self.provider
+
         def raise_compiler_error(message):
             raise _MacroReturn(message)
 
@@ -520,8 +526,9 @@ class TestSnapshotTargetValidation(unittest.TestCase):
         template = jinja_env.get_template('materializations/snapshot.sql', globals={
             'config': config,
             'model': {'name': 'my_snapshot', 'database': 'spark_catalog', 'schema': 'analytics'},
-            'get_or_create_relation': lambda **kwargs: (True, self.target_relation),
+            'get_or_create_relation': lambda **kwargs: (True, SimpleNamespace(is_table=True)),
             # the sandbox refuses to call Mock methods
+            'adapter': SimpleNamespace(get_provider=get_provider),
             'exceptions': SimpleNamespace(raise_compiler_error=raise_compiler_error),
         })
         self.materialization = template.module.dbt_macro__materialization_snapshot_iomete
@@ -531,25 +538,25 @@ class TestSnapshotTargetValidation(unittest.TestCase):
             self.materialization()
         return _squash(raised.exception.value)
 
-    def test_existing_table_that_could_not_be_described_asks_to_rerun(self):
-        self.target_relation.provider = None
-        self.target_relation.table_fields = None
-
-        self.assertEqual(self._error(),
-                         'Could not read the details of the existing table spark_catalog.analytics.my_snapshot '
-                         'while listing the schema (see the warning above). Re-run dbt.')
-
     def test_existing_table_in_another_format_is_rejected(self):
-        self.target_relation.provider = 'parquet'
+        self.provider = 'parquet'
 
         self.assertEqual(self._error(),
                          "The existing table spark_catalog.analytics.my_snapshot is in another format than 'iceberg'")
 
     def test_described_table_without_provider_is_rejected_as_another_format(self):
-        self.target_relation.provider = None
+        self.provider = None
 
         self.assertEqual(self._error(),
                          "The existing table spark_catalog.analytics.my_snapshot is in another format than 'iceberg'")
+
+    def test_describe_error_fails_the_snapshot(self):
+        from dbt_common.exceptions import DbtRuntimeError
+
+        self.provider = DbtRuntimeError("Connection reset by peer")
+
+        with self.assertRaisesRegex(DbtRuntimeError, "Connection reset by peer"):
+            self.materialization()
 
 
 class TestTableMaterialization(unittest.TestCase):
@@ -561,19 +568,29 @@ class TestTableMaterialization(unittest.TestCase):
         jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
 
         self.old_relation = None
+        self.provider = 'iceberg'
+        self.described = []
         self.dropped = []
+        self.config = {}
 
         def statement(name, language=None, caller=None):
             return caller()
 
+        def get_provider(relation):
+            self.described.append(relation)
+            if isinstance(self.provider, Exception):
+                raise self.provider
+            return self.provider
+
         config = mock.Mock()
-        config.get = lambda key, default=None: default
+        config.get = lambda key, default=None: self.config.get(key, default)
 
         template = jinja_env.get_template('materializations/table.sql', globals={
             'config': config,
             'model': {'language': 'sql', 'alias': 'my_table', 'database': 'spark_catalog', 'schema': 'analytics'},
             # the sandbox refuses to call Mock methods
             'adapter': SimpleNamespace(get_relation=lambda **kwargs: self.old_relation,
+                                       get_provider=get_provider,
                                        drop_relation=self.dropped.append),
             'api': SimpleNamespace(Relation=SimpleNamespace(create=lambda **kwargs: 'my_table')),
             'run_hooks': lambda hooks: '',
@@ -587,22 +604,38 @@ class TestTableMaterialization(unittest.TestCase):
         })
         self.materialization = template.module.dbt_macro__materialization_table_iomete
 
-    def _drops_old_relation(self, **relation):
-        self.old_relation = SimpleNamespace(**relation)
+    def _drops_old_relation(self, is_table=True):
+        self.old_relation = SimpleNamespace(is_table=is_table)
         self.materialization()
         return self.dropped == [self.old_relation]
 
     def test_existing_iceberg_table_is_replaced_without_drop(self):
-        self.assertFalse(self._drops_old_relation(is_table=True, is_iceberg=True, table_fields=[]))
-
-    def test_existing_table_that_could_not_be_described_is_replaced_without_drop(self):
-        self.assertFalse(self._drops_old_relation(is_table=True, is_iceberg=None, table_fields=None))
+        self.assertFalse(self._drops_old_relation())
 
     def test_existing_non_iceberg_table_is_dropped(self):
-        self.assertTrue(self._drops_old_relation(is_table=True, is_iceberg=False, table_fields=[]))
+        self.provider = 'parquet'
 
-    def test_existing_view_is_dropped(self):
-        self.assertTrue(self._drops_old_relation(is_table=False, is_iceberg=None, table_fields=None))
+        self.assertTrue(self._drops_old_relation())
+
+    def test_existing_view_is_dropped_without_describe(self):
+        self.assertTrue(self._drops_old_relation(is_table=False))
+        self.assertEqual(self.described, [])
+
+    def test_non_iceberg_model_drops_without_describe(self):
+        self.config['file_format'] = 'parquet'
+
+        self.assertTrue(self._drops_old_relation())
+        self.assertEqual(self.described, [])
+
+    def test_describe_error_fails_before_drop(self):
+        from dbt_common.exceptions import DbtRuntimeError
+
+        self.provider = DbtRuntimeError("Connection reset by peer")
+
+        with self.assertRaisesRegex(DbtRuntimeError, "Connection reset by peer"):
+            self._drops_old_relation()
+        self.assertEqual(self.dropped, [])
+
 
 class TestSnapshotStagingRelation(unittest.TestCase):
 
