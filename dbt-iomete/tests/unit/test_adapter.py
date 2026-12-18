@@ -475,3 +475,19 @@ class TestSparkAdapter(unittest.TestCase):
 
     def test_connect_keeps_generic_message_without_server_error(self):
         self.assertIn('Make sure host, port', self._open_failing_with(OSError("connection refused")))
+
+    def test_staging_temp_view_columns_come_from_describe_temp_view(self):
+        set_invocation_context({})
+        config = self._get_target_http(self.project_cfg)
+        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        for staging in (
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_model__dbt_tmp'),
+            adapter.Relation.create(identifier='spark_catalog__analytics__my_snapshot__dbt_tmp', type='view'),
+        ):
+            with self.subTest(staging=str(staging)), \
+                    mock.patch.object(adapter, 'execute_macro',
+                                      return_value=[{'col_name': 'id', 'data_type': 'int'}]) as execute_macro:
+                columns = adapter.get_columns_in_relation(staging)
+
+                execute_macro.assert_called_once_with('describe_temp_view', kwargs={'relation': staging})
+                self.assertEqual([(column.column, column.dtype) for column in columns], [('id', 'int')])

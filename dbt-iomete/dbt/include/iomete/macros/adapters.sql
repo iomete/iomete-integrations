@@ -79,12 +79,7 @@
 
 {#-- We can't use temporary tables with `create ... as ()` syntax #}
 {% macro create_temporary_view(relation, compiled_code) -%}
-  {% set tmp_identifier = relation.identifier.split(".").pop() %}
-  {% set tmp_relation = relation.incorporate(path = {
-      "identifier": tmp_identifier,
-      "schema": None
-  }) -%}
-  create or replace global temporary view {{ tmp_relation }} as
+  create or replace temporary view {{ relation.include(database=false, schema=false) }} as
     {{ compiled_code }}
 {% endmacro %}
 
@@ -155,9 +150,10 @@
   {%- endcall -%}
 {% endmacro %}
 
+{#-- IOMETE's access control rejects `describe <view>` for a session temporary view: it has no database --#}
 {% macro describe_temp_view(relation) %}
   {% call statement('describe_temp_view', fetch_result=True) -%}
-    describe {{ relation.include(schema=False) }}
+    describe query select * from {{ relation.include(schema=False) }}
   {% endcall %}
 
   {% do return(load_result('describe_temp_view').table) %}
@@ -246,15 +242,13 @@
 
 
 {% macro iomete__make_temp_relation(base_relation, suffix) %}
-    {#-- global_temp is shared by every session on a compute, so the name must carry
-         the catalog and schema or concurrent runs overwrite each other's temp view --#}
-    {% set tmp_identifier = 'global_temp.' ~ base_relation.database ~ '__' ~ base_relation.schema ~ '__' ~ base_relation.identifier ~ suffix %}
+    {% set tmp_identifier = base_relation.database ~ '__' ~ base_relation.schema ~ '__' ~ base_relation.identifier ~ suffix %}
     {% set tmp_relation = base_relation.incorporate(path = {
         "identifier": tmp_identifier,
         "schema": None
     }) -%}
 
-    {% do return(tmp_relation) %}
+    {% do return(tmp_relation.include(database=false, schema=false)) %}
 {% endmacro %}
 
 

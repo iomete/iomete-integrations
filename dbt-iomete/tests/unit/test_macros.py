@@ -79,10 +79,9 @@ class TestSparkMacros(unittest.TestCase):
         self.assertEqual(captured["list_tables"], "show tables in analytics")
         self.assertEqual(captured["list_views"], "show views in analytics")
 
-    def test_make_temp_relation_is_qualified_by_catalog_and_schema(self):
-        # global_temp is one namespace per compute, shared by every session, so a
-        # name built from the model identifier alone lets concurrent runs in other
-        # catalogs or schemas replace each other's temp view.
+    def test_make_temp_relation_is_a_session_temp_view(self):
+        # global_temp is shared by every session on a compute, so concurrent runs of
+        # one model would merge each other's batch.
         from dbt.adapters.iomete import SparkRelation
 
         def _return(value):
@@ -99,17 +98,31 @@ class TestSparkMacros(unittest.TestCase):
         except _MacroReturn as macro_return:
             tmp_relation = macro_return.value
 
-        self.assertEqual(tmp_relation.identifier,
-                         'global_temp.my_catalog__my_schema__my_model__dbt_tmp')
+        # dbt's unit test materialization creates a temp view from this relation as is
+        self.assertEqual(str(tmp_relation), 'my_catalog__my_schema__my_model__dbt_tmp')
 
-        sql = self.__run_macro(
-            template, 'iomete__create_table_as', True,
-            tmp_relation.include(database=False, schema=False), 'select 1').strip()
+        sql = self.__run_macro(template, 'iomete__create_table_as', True, tmp_relation, 'select 1').strip()
 
         self.assertEqual(
             sql,
-            'create or replace global temporary view '
+            'create or replace temporary view '
             'my_catalog__my_schema__my_model__dbt_tmp as select 1')
+
+    def test_describe_temp_view_describes_a_query(self):
+        captured = {}
+
+        def fake_statement(name, **kwargs):
+            captured[name] = _squash(kwargs['caller']())
+            return ''
+
+        self.default_context['statement'] = fake_statement
+        self.default_context['load_result'] = lambda name: mock.Mock()
+        self.default_context['return'] = lambda value: value
+        template = self.__get_template('adapters.sql')
+
+        template.module.describe_temp_view(_Relation('my_model__dbt_tmp'))
+
+        self.assertEqual(captured['describe_temp_view'], 'describe query select * from my_model__dbt_tmp')
 
     def test_macros_create_table_as(self):
         template = self.__get_template('adapters.sql')
@@ -223,6 +236,20 @@ def _squash(sql):
     return re.sub(r'\s+', ' ', sql).strip()
 
 
+def _make_temp_relation(relation, suffix='__dbt_tmp'):
+    def _raise_return(value):
+        raise _MacroReturn(value)
+
+    template = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                           extensions=['jinja2.ext.do', ]).get_template('adapters.sql',
+                                                                         globals={'return': _raise_return})
+    try:
+        template.module.iomete__make_temp_relation(relation, suffix)
+    except _MacroReturn as macro_return:
+        return macro_return.value
+    raise AssertionError('macro did not return a relation')
+
+
 class TestIncrementalStrategyMacros(unittest.TestCase):
     """Render the strategy macros without a cluster and check the Spark SQL they emit."""
 
@@ -327,6 +354,57 @@ class TestIncrementalStrategyMacros(unittest.TestCase):
         sql = self._get_incremental_sql('insert_overwrite')
 
         self.assertIn('select `id`, `country`, `msg`, NULL AS `only_in_target`', sql)
+
+
+class TestIncrementalMaterialization(unittest.TestCase):
+    """The relation an incremental run stages its batch in, per model language."""
+
+    def _staged_relation(self, language):
+        from dbt_common.clients.jinja import get_environment
+        from dbt.adapters.iomete import SparkRelation
+
+        jinja_env = get_environment()
+        jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
+
+        staged = []
+
+        def create_table_as(temporary, relation, compiled_code, language='sql'):
+            if temporary:
+                staged.append(relation)
+            return ''
+
+        this = SparkRelation.create(database='my_catalog', schema='my_schema', identifier='my_model')
+        template = jinja_env.get_template('materializations/incremental/incremental.sql', globals={
+            'config': mock.Mock(get=lambda key, default=None: default),
+            'model': {'language': language},
+            'this': this,
+            'compiled_code': 'select 1',
+            'adapter': mock.Mock(),
+            'pre_hooks': [],
+            'post_hooks': [],
+            'dbt_iomete_validate_get_file_format': lambda file_format: file_format,
+            'dbt_iomete_validate_get_incremental_strategy': lambda strategy, file_format: strategy,
+            'should_full_refresh': lambda: False,
+            'incremental_validate_on_schema_change': lambda on_schema_change, default: default,
+            'load_relation': lambda relation: relation,
+            'make_temp_relation': _make_temp_relation,
+            'statement': lambda *args, **kwargs: kwargs['caller'](),
+            'run_hooks': lambda hooks: '',
+            'create_table_as': create_table_as,
+            'process_schema_changes': lambda *args: None,
+            'dbt_iomete_get_incremental_sql': lambda *args: 'merge',
+            'persist_docs': lambda *args: None,
+            'return': lambda value: value,
+        })
+        template.module.dbt_macro__materialization_incremental_iomete()
+        return staged[0]
+
+    def test_sql_model_stages_in_an_unqualified_session_temp_view(self):
+        self.assertEqual(str(self._staged_relation('sql')), 'my_catalog__my_schema__my_model__dbt_tmp')
+
+    def test_python_model_staging_relation_is_unchanged(self):
+        self.assertEqual(str(self._staged_relation('python')),
+                         'my_catalog.global_temp.my_catalog__my_schema__my_model__dbt_tmp')
 
 
 class TestIncrementalStrategyValidation(unittest.TestCase):
@@ -560,3 +638,42 @@ class TestTableMaterialization(unittest.TestCase):
 
     def test_existing_view_is_dropped(self):
         self.assertTrue(self._drops_old_relation(is_table=False, is_iceberg=None, table_fields=None))
+
+class TestSnapshotStagingRelation(unittest.TestCase):
+
+    def test_staging_is_an_unqualified_session_temp_view(self):
+        from dbt_common.clients.jinja import get_environment
+        from dbt.adapters.iomete import SparkRelation
+
+        jinja_env = get_environment()
+        jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
+        adapters = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                               extensions=['jinja2.ext.do', ]).get_template('adapters.sql')
+
+        statements = []
+
+        def _raise_return(value):
+            raise _MacroReturn(value)
+
+        def statement(name, **kwargs):
+            statements.append(_squash(kwargs['caller']()))
+            return ''
+
+        template = jinja_env.get_template('materializations/snapshot.sql', globals={
+            'make_temp_relation': _make_temp_relation,
+            'snapshot_staging_table': lambda strategy, sql, target_relation: 'select 1',
+            'statement': statement,
+            'create_table_as': adapters.module.iomete__create_table_as,
+            'return': _raise_return,
+        })
+        target = SparkRelation.create(database='my_catalog', schema='my_schema', identifier='my_snapshot')
+
+        try:
+            template.module.dbt_macro__iomete_build_snapshot_staging_table(mock.Mock(), 'select 1', target)
+            self.fail('macro did not return a relation')
+        except _MacroReturn as macro_return:
+            staging = macro_return.value
+
+        self.assertEqual(staging.type, 'view')
+        self.assertEqual(statements, ['create or replace temporary view '
+                                      'my_catalog__my_schema__my_snapshot__dbt_tmp as select 1'])

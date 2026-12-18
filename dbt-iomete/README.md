@@ -137,4 +137,38 @@ The overwrite is one atomic Iceberg operation. Values map to target columns by n
 than source position, and a target column missing from the current model result receives
 `NULL`.
 
+### Snapshots
+
+Every `dbt snapshot` run merges its changes into the snapshot table, even when the source
+has not changed since the last run. On Iceberg, each merge commits a new table snapshot, so
+a snapshot scheduled every few minutes adds table snapshots and metadata files on every run.
+This matches how dbt-spark and dbt-databricks behave.
+
+If you run snapshots on a schedule, enable
+[Table Maintenance](https://iomete.com/resources/user-guide/table-maintenance/overview) for
+the snapshot tables and keep the **Expire Snapshots** operation on, so old table snapshots
+are removed regularly.
+
+Expire Snapshots does not remove old `metadata.json` files. To limit those, set the Iceberg
+metadata properties through the `tblproperties` config:
+
+```sql
+{{ config(
+    tblproperties={
+      'write.metadata.delete-after-commit.enabled': 'true',
+      'write.metadata.previous-versions-max': '100'
+    }
+) }}
+```
+
+The config applies when the snapshot table is created. For an existing table, set the
+properties once with `alter table`:
+
+```sql
+alter table my_schema.my_snapshot set tblproperties (
+  'write.metadata.delete-after-commit.enabled' = 'true',
+  'write.metadata.previous-versions-max' = '100'
+)
+```
+
 For more information, consult [the docs](https://iomete.com/docs/guides/dbt/getting-started-with-iomete-dbt).
