@@ -109,6 +109,13 @@ class HttpStatusError(Exception):
         self.status = status
 
 
+class ReplyTimeoutError(TimeoutError):
+    def __init__(self, setting, seconds):
+        super().__init__(f"No reply within {setting} ({seconds}s)")
+        self.setting = setting
+        self.seconds = seconds
+
+
 TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPException, HttpStatusError)
 
 
@@ -134,8 +141,7 @@ class IometeHttpClient(THttpClient):
         self.setTimeout(self._timeouts[name] * 1000)
 
     def _timeout_error(self):
-        name = self._timeout_name
-        return TimeoutError(f"No reply within {name} ({self._timeouts[name]}s)")
+        return ReplyTimeoutError(self._timeout_name, self._timeouts[self._timeout_name])
 
     def flush(self):
         try:
@@ -309,8 +315,17 @@ class SparkConnectionManager(SQLConnectionManager):
                 raise DbtRuntimeError(str(exc) or _describe(exc))
 
     def _lost_connection(self, exc):
+        lakehouse = self.profile.credentials.lakehouse
+
+        if isinstance(exc, ReplyTimeoutError):
+            return DbtRuntimeError(
+                f"No reply from lakehouse {lakehouse} within {exc.setting} ({exc.seconds}s) while running a query. "
+                f"Increase {exc.setting} in the profile if the lakehouse needs longer to answer, "
+                f"or check that the lakehouse is running."
+            )
+
         return DbtRuntimeError(
-            f"Lost connection to lakehouse {self.profile.credentials.lakehouse} while running a query "
+            f"Lost connection to lakehouse {lakehouse} while running a query "
             f"({_describe(exc)}). The driver may have restarted or run out of memory."
         )
 

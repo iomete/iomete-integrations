@@ -19,6 +19,7 @@ from dbt_common.exceptions import DbtRuntimeError
 from dbt.adapters.iomete.connections import (
     HttpStatusError,
     IometeHttpClient,
+    ReplyTimeoutError,
     PyhiveConnectionWrapper,
     SparkConnectionManager,
     SparkCredentials,
@@ -343,6 +344,14 @@ class TestExceptionHandler(unittest.TestCase):
     def setUp(self):
         self.manager = SparkConnectionManager(
             mock.Mock(credentials=_credentials()), multiprocessing.get_context('spawn')
+        )
+
+    def test_reply_timeout_names_the_setting(self):
+        self.assertEqual(
+            self._message(ReplyTimeoutError('fetch_timeout', 60)),
+            "No reply from lakehouse lh within fetch_timeout (60s) while running a query. "
+            "Increase fetch_timeout in the profile if the lakehouse needs longer to answer, "
+            "or check that the lakehouse is running.",
         )
 
     def _message(self, exc):
