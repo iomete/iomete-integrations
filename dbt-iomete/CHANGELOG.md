@@ -1,4 +1,5 @@
 ## Unreleased
+- Added support for Python 3.13 and 3.14. Python 3.10 to 3.12 remain supported.
 - Fixed incremental models and snapshots losing data when `describe extended` failed for an existing relation during schema listing (for example after a dropped connection). Such relations are now kept with a warning instead of being skipped; only relations reported as not found are left out.
 - When an existing table could not be described, a snapshot stops and asks you to re-run, dbt no longer drops an Iceberg `table` model's existing table before replacing it, and `dbt docs generate` leaves its columns out with a warning.
 - Fixed snapshots failing with `macro 'dbt_macro__create_schema' takes not more than 1 argument(s)` when the target schema was not found at snapshot time. The snapshot now creates the missing schema.
