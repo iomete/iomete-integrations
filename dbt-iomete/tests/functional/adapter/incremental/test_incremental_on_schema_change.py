@@ -21,6 +21,16 @@ from dbt.tests.util import (
     run_dbt
 )
 
+_MODELS__INCREMENTAL_IGNORE_REMOVE_ONE = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='ignore') }}
+
+{% if is_incremental() %}
+select 2 as id, 'b' as keep_col
+{% else %}
+select 1 as id, 'a' as keep_col, 'x' as dropped_col
+{% endif %}
+"""
+
 
 class TestIncrementalMergeOnSchemaChange(BaseIncrementalOnSchemaChange):
     @pytest.fixture(scope="class")
@@ -109,3 +119,64 @@ class TestIncrementalAppendOnSchemaChange(BaseRenamedOnSchemaChange):
 class TestIncrementalDeleteInsertOnSchemaChange(BaseRenamedOnSchemaChange):
     prefix = "incremental_delete_insert"
     strategy = "delete+insert"
+
+
+class TestIncrementalInsertOverwriteOnSchemaChange(BaseRenamedOnSchemaChange):
+    prefix = "incremental_insert_overwrite"
+    strategy = "insert_overwrite"
+
+    # one partition per id: the second run's new ids must not replace the rows from the first
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return {
+            "models": {
+                "+incremental_strategy": self.strategy,
+                "+file_format": "iceberg",
+                "+partition_by": "id",
+            }
+        }
+
+
+# A column missing from the model fails under 'ignore', whatever the strategy.
+class BaseIgnoreRemovedColumn:
+    strategy: str
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return {
+            "models": {
+                "+incremental_strategy": self.strategy,
+                "+file_format": "iceberg",
+            }
+        }
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {f"{self.prefix}_ignore_remove_one.sql": _MODELS__INCREMENTAL_IGNORE_REMOVE_ONE}
+
+    def test_removed_column_fails(self, project):
+        run_dbt(["run"])
+        results = run_dbt(["run"], expect_pass=False)
+
+        assert "is missing columns that exist in" in results[0].message
+        assert ": dropped_col." in results[0].message
+
+
+class TestIncrementalMergeIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
+    prefix = "merge"
+    strategy = "merge"
+
+
+class TestIncrementalAppendIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
+    prefix = "append"
+    strategy = "append"
+
+
+class TestIncrementalDeleteInsertIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
+    prefix = "delete_insert"
+    strategy = "delete+insert"
+
+
+class TestIncrementalInsertOverwriteIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
+    prefix = "insert_overwrite"
+    strategy = "insert_overwrite"

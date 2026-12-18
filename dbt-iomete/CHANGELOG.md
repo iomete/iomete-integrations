@@ -10,6 +10,8 @@
 - Fixed failed snapshots leaving a `<snapshot>__dbt_tmp` view in the target schema. Views left by earlier versions are not removed; drop them manually.
 - Fixed dbt unit tests failing to create their temporary view.
 - Documented that every snapshot run creates an Iceberg table snapshot, and how to clean them up.
+- An incremental model with `on_schema_change: ignore`, the default, now fails when it no longer returns a column that the existing table has, as dbt documents. Before, the run passed and new rows got `NULL` in that column, so a renamed column silently stopped receiving values. Runs that passed this way now fail with a message that names the missing columns. To keep a removed column and write `NULL` to it for new rows, set `on_schema_change: append_new_columns`.
+- Fixed incremental models with `on_schema_change: ignore` writing `NULL` to a column whose name changed only in case, for example from `id` to `ID`. The column now keeps receiving values, since Spark matches column names regardless of case.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.
