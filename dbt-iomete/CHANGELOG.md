@@ -5,6 +5,7 @@
 - Fixed snapshots sometimes failing with `macro 'dbt_macro__create_schema' takes not more than 1 argument(s)` even though their target schema existed.
 - Snapshots run faster: they no longer check whether their target schema exists, since dbt already creates missing schemas before any model runs.
 - Removed the `list_relations_threads` profile setting, which is no longer needed. Profiles that still set it keep working; dbt ignores the value.
+- Removed the `provider`, `is_iceberg`, `table_fields` and `describe_table_rows` attributes from dbt-iomete relations. Custom macros that read them now see them as undefined; use `adapter.get_provider(relation)` for the table format and `adapter.get_columns_in_relation(relation)` for its columns.
 - Fixed `dbt docs generate` failing with `Catalog <name> does not support views` on catalogs without view support, a regression since 1.8.2.
 - Fixed: a `SELECT` in a pre-hook or post-hook that fails while running, such as `select raise_error('...')`, now fails the model instead of passing silently.
 - `server_side_parameters` in the profile now takes effect. Before, dbt-iomete accepted the setting but never sent it to Spark, so it had no effect. The Spark settings listed there now apply to every dbt session. You can also use it to change dbt-iomete's defaults, such as `spark.sql.thriftServer.incrementalCollect`, which is now `false` by default. A setting Spark does not allow per session, such as `spark.driver.memory`, now makes the connection fail with Spark's error message.
