@@ -110,6 +110,8 @@ class ReplyTimeoutError(TimeoutError):
 
 
 TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPException, HttpStatusError)
+# At connect time a plain OSError (e.g. DNS) usually means a wrong host, so only queries treat it as a lost connection.
+QUERY_TRANSPORT_ERRORS = TRANSPORT_ERRORS + (OSError,)
 
 
 class IometeHttpClient(THttpClient):
@@ -295,7 +297,7 @@ class SparkConnectionManager(SQLConnectionManager):
         except Exception as exc:
             logger.debug("Error while running:\n{}".format(sql))
             logger.debug(exc)
-            if isinstance(exc, TRANSPORT_ERRORS):
+            if isinstance(exc, QUERY_TRANSPORT_ERRORS):
                 raise self._lost_connection(exc) from exc
             if len(exc.args) == 0 and str(exc):
                 raise
@@ -325,7 +327,7 @@ class SparkConnectionManager(SQLConnectionManager):
     def execute(self, sql, auto_begin=False, fetch=False, limit=None):
         try:
             return super().execute(sql, auto_begin=auto_begin, fetch=fetch, limit=limit)
-        except TRANSPORT_ERRORS as exc:
+        except QUERY_TRANSPORT_ERRORS as exc:
             raise self._lost_connection(exc) from exc
 
     def cancel(self, connection):
@@ -392,7 +394,8 @@ class SparkConnectionManager(SQLConnectionManager):
                 if error_msg and not retryable:
                     raise FailedToConnectError(error_msg) from e
 
-                session_may_exist = transport is not None and transport.got_ok_reply
+                session_rejected = bool(e.args) and isinstance(e.args[0], ttypes.TOpenSessionResp)
+                session_may_exist = transport is not None and transport.got_ok_reply and not session_rejected
                 can_retry = i < creds.connect_retries and not session_may_exist
                 retryable_message = error_msg or _is_retryable_error(e)
 
