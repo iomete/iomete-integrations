@@ -2,7 +2,8 @@
 - Added support for Python 3.13 and 3.14. Python 3.10 to 3.12 remain supported.
 - Fixed incremental models and snapshots losing data when `describe extended` failed for an existing relation during schema listing (for example after a dropped connection). Such relations are now kept with a warning instead of being skipped; only relations reported as not found are left out.
 - When an existing table could not be described, a snapshot stops and asks you to re-run, dbt no longer drops an Iceberg `table` model's existing table before replacing it, and `dbt docs generate` leaves its columns out with a warning.
-- Fixed snapshots failing with `macro 'dbt_macro__create_schema' takes not more than 1 argument(s)` when the target schema was not found at snapshot time. The snapshot now creates the missing schema.
+- Fixed snapshots sometimes failing with `macro 'dbt_macro__create_schema' takes not more than 1 argument(s)` even though their target schema existed.
+- Snapshots run faster: they no longer check whether their target schema exists, since dbt already creates missing schemas before any model runs.
 - Fixed `dbt docs generate` failing with `Catalog <name> does not support views` on catalogs without view support, a regression since 1.8.2.
 - Fixed: a `SELECT` in a pre-hook or post-hook that fails while running, such as `select raise_error('...')`, now fails the model instead of passing silently.
 - `server_side_parameters` in the profile now takes effect. Before, dbt-iomete accepted the setting but never sent it to Spark, so it had no effect. The Spark settings listed there now apply to every dbt session. You can also use it to change dbt-iomete's defaults, such as `spark.sql.thriftServer.incrementalCollect`, which is now `false` by default. A setting Spark does not allow per session, such as `spark.driver.memory`, now makes the connection fail with Spark's error message.
