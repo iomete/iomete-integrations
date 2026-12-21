@@ -63,6 +63,16 @@ select 1 as id, 1 as a, 1 as b
 {% endif %}
 """
 
+_MODELS__INCREMENTAL_SYNC_DROPS_PARTITION_COLUMN = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='sync_all_columns', partition_by=['p']) }}
+
+{% if is_incremental() %}
+select 2 as id, cast(2 as bigint) as a, 'b' as added_col
+{% else %}
+select 1 as id, 1 as a, 'x' as p
+{% endif %}
+"""
+
 _MODELS__INCREMENTAL_RENAMED_BY_CASE = """
 {{{{ config(materialized='incremental', unique_key='id', on_schema_change='{on_schema_change}') }}}}
 
@@ -230,6 +240,7 @@ class TestIncrementalSyncAllColumnsTypeChange:
             "sync_refused_type.sql": _MODELS__INCREMENTAL_SYNC_REFUSED_TYPE,
             "sync_widened_type.sql": _MODELS__INCREMENTAL_SYNC_WIDENED_TYPE,
             "sync_widened_and_refused_types.sql": _MODELS__INCREMENTAL_SYNC_WIDENED_AND_REFUSED_TYPES,
+            "sync_drops_partition_column.sql": _MODELS__INCREMENTAL_SYNC_DROPS_PARTITION_COLUMN,
         }
 
     def test_refused_type_change_fails_before_changing_the_table(self, project):
@@ -259,6 +270,17 @@ class TestIncrementalSyncAllColumnsTypeChange:
         columns = [(name, dtype) for name, dtype, _ in
                    get_relation_columns(project.adapter, "sync_widened_and_refused_types")]
         assert columns == [("a", widened_type), ("b", "int"), ("id", "int")]
+
+
+    def test_refused_drop_fails_after_the_other_changes(self, project):
+        run_dbt(["run", "--select", "sync_drops_partition_column"])
+
+        results = run_dbt(["run", "--select", "sync_drops_partition_column"], expect_pass=False)
+
+        assert "Cannot find source column for partition field" in results[0].message
+        columns = [(name, dtype) for name, dtype, _ in
+                   get_relation_columns(project.adapter, "sync_drops_partition_column")]
+        assert columns == [("a", "bigint"), ("added_col", "string"), ("id", "int"), ("p", "string")]
 
 
 class TestIncrementalColumnRenamedOnlyByCase:

@@ -585,7 +585,8 @@ class TestSyncColumnSchemas(unittest.TestCase):
                 'adapter': SimpleNamespace(quote=lambda name: f'`{name}`',
                                            spark_major_version=self.spark_major_version),
                 'log': lambda message: '',
-                'run_query': lambda sql: self.statements.append(_squash(sql)),
+                'alter_column_types': lambda relation, changes: self.statements.append(
+                    ('types', [(c['column_name'], c['new_type']) for c in changes])),
                 'alter_relation_add_remove_columns': alter_relation_add_remove_columns,
                 'alter_column_type': lambda relation, name, new_type: self.statements.append(
                     ('type', name, new_type)),
@@ -636,7 +637,7 @@ class TestSyncColumnSchemas(unittest.TestCase):
                    source={'id': 'int', 'x': 'bigint', 'y': 'string', 'new': 'int'})
 
         self.assertEqual(self.statements, [
-            'alter table my_target alter column `x` type bigint, `y` type string',
+            ('types', [('x', 'bigint'), ('y', 'string')]),
             ('add', ['new']),
             ('drop', ['gone']),
         ])
@@ -691,12 +692,18 @@ class TestAlterColumnsQuoting(unittest.TestCase):
         from dbt.adapters.iomete import SparkColumn
         self.column = SparkColumn
         self.statements = []
-        template = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
-                               extensions=['jinja2.ext.do', ]).get_template('adapters.sql', globals={
-                                   'adapter': SimpleNamespace(quote=lambda name: f'`{name}`'),
-                                   'run_query': lambda sql: self.statements.append(_squash(sql)),
-                               })
-        self.alter = template.module.iomete__alter_relation_add_remove_columns
+
+        def statement(name, **kwargs):
+            self.statements.append(_squash(kwargs['caller']()))
+            return ''
+
+        self.template = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                                    extensions=['jinja2.ext.do', ]).get_template('adapters.sql', globals={
+                                        'adapter': SimpleNamespace(quote=lambda name: f'`{name}`'),
+                                        'run_query': lambda sql: self.statements.append(_squash(sql)),
+                                        'statement': statement,
+                                    })
+        self.alter = self.template.module.iomete__alter_relation_add_remove_columns
 
     def test_add_and_drop_quote_column_names(self):
         relation = mock.MagicMock(type='table')
@@ -708,6 +715,19 @@ class TestAlterColumnsQuoting(unittest.TestCase):
             'alter table my_table drop column `order`',
             'alter table my_table add columns `line.total` int',
         ])
+
+    def test_type_changes_go_in_one_statement_with_quoted_column_names(self):
+        self.template.module.iomete__alter_column_types('my_table', [
+            {'column_name': 'line.total', 'new_type': 'bigint'},
+            {'column_name': 'order', 'new_type': 'double'},
+        ])
+
+        self.assertEqual(self.statements, ['alter table my_table alter column `line.total` type bigint, `order` type double'])
+
+    def test_one_type_change_quotes_the_column_name(self):
+        self.template.module.iomete__alter_column_type('my_table', 'order', 'bigint')
+
+        self.assertEqual(self.statements, ['alter table my_table alter column `order` type bigint;'])
 
 
 class TestSnapshotMergeMacro(unittest.TestCase):

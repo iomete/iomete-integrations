@@ -24,11 +24,7 @@
   {%- if on_schema_change == 'sync_all_columns' -%}
     {#-- Spark 4 applies a multi-column ALTER as one Iceberg commit, so a refused change leaves the table unchanged --#}
     {%- if new_target_types | length > 1 and adapter.spark_major_version() >= 4 -%}
-      {%- set sql -%}
-        alter table {{ target_relation }} alter column
-        {%- for ntt in new_target_types %} {{ adapter.quote(ntt['column_name']) }} type {{ ntt['new_type'] }}{{ ',' if not loop.last }}{% endfor %}
-      {%- endset -%}
-      {%- do run_query(sql) -%}
+      {%- do alter_column_types(target_relation, new_target_types) -%}
     {%- else -%}
       {%- for ntt in new_target_types -%}
         {%- do alter_column_type(target_relation, ntt['column_name'], ntt['new_type']) -%}

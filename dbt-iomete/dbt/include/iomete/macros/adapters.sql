@@ -259,6 +259,19 @@
 {% endmacro %}
 
 
+{% macro alter_column_types(relation, changes) -%}
+  {{ return(adapter.dispatch('alter_column_types', 'dbt')(relation, changes)) }}
+{%- endmacro %}
+
+
+{% macro iomete__alter_column_types(relation, changes) -%}
+  {% call statement('alter_column_types') %}
+    alter table {{ relation }} alter column
+    {%- for change in changes %} {{ adapter.quote(change['column_name']) }} type {{ change['new_type'] }}{{ ',' if not loop.last }}{% endfor %}
+  {% endcall %}
+{%- endmacro %}
+
+
 {% macro iomete__alter_relation_add_remove_columns(relation, add_columns, remove_columns) %}
   
   {% if remove_columns %}
