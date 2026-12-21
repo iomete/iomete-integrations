@@ -109,6 +109,7 @@ Optional overrides (sensible defaults are built in):
 | `DBT_IOMETE_DRIVER_NODE_TYPE`  | `driver-small` | Compute driver node type (2vCPU/8GB) |
 | `DBT_IOMETE_EXECUTOR_NODE_TYPE`| `exec-x-small` | Compute executor node type       |
 | `DBT_IOMETE_MAX_EXECUTORS`     | `4`            | Compute autoscale ceiling        |
+| `DBT_IOMETE_SPARK_IMAGE`       | _(platform default)_ | Compute image, e.g. `iometeinternal.azurecr.io/dev/spark-py:4.2.1-latest`. When the tag starts with a version (`4.2.1-latest`), the healthcheck fails if the compute runs another Spark version. Other tags (`latest`) are not checked |
 | `DBT_IOMETE_ACTIVE_TIMEOUT_SECONDS` | `120`     | Seconds to wait for compute ACTIVE |
 | `DBT_IOMETE_POLL_INTERVAL_SECONDS`  | `10`      | Seconds between status polls      |
 

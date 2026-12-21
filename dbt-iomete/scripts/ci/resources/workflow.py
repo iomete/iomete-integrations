@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import time
 
@@ -141,7 +142,7 @@ def _ensure_compute_running(config: Config, compute_name: str, token: str) -> No
 
 
 def healthcheck(config: Config) -> None:
-    """Ensure the compute is running, then run ``SELECT 1`` as the test user.
+    """Ensure the compute is running, then run ``select version()`` as the test user.
 
     This is the closest check to what the suites do: it proves the test user can
     reach the compute and query through the same thrift path the dbt adapter uses.
@@ -166,12 +167,12 @@ def healthcheck(config: Config) -> None:
         )
 
     logger.info(
-        "Healthcheck: connecting to compute %r as %r and running SELECT 1",
+        "Healthcheck: connecting to compute %r as %r and running select version()",
         compute,
         username,
     )
 
-    def attempt() -> None:
+    def attempt() -> str:
         conn = hive.connect(
             scheme=config.scheme,
             host=config.host,
@@ -184,12 +185,13 @@ def healthcheck(config: Config) -> None:
         )
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT 1")
+            cursor.execute("select version()")
             result = cursor.fetchall()
-            if not result or result[0][0] != 1:
+            if not result or not result[0][0]:
                 raise ProvisionError(
-                    f"Healthcheck SELECT 1 returned unexpected result: {result!r}"
+                    f"Healthcheck select version() returned unexpected result: {result!r}"
                 )
+            return result[0][0]
         finally:
             conn.close()
 
@@ -199,9 +201,8 @@ def healthcheck(config: Config) -> None:
 
     while True:
         try:
-            attempt()
-            logger.info("Healthcheck OK: the test user can query the compute.")
-            return
+            spark_version = attempt()
+            break
         except Exception as exc:
             if time.time() >= deadline:
                 raise ProvisionError(
@@ -211,6 +212,23 @@ def healthcheck(config: Config) -> None:
                 "Healthcheck not ready yet (%s); retrying ...", type(exc).__name__
             )
             time.sleep(config.poll_interval_seconds)
+
+    expected = expected_spark_version(config.spark_image)
+
+    if expected and spark_version.split()[0] != expected:
+        raise ProvisionError(
+            f"Compute {compute!r} runs Spark {spark_version!r}, but image "
+            f"{config.spark_image!r} was requested."
+        )
+
+    logger.info("Healthcheck OK: the test user can query the compute (Spark %s).", spark_version)
+
+
+def expected_spark_version(image: str | None) -> str | None:
+    """The Spark version in an image tag such as ``spark-py:4.2.1-latest``, if it has one."""
+    match = re.match(r"(\d+\.\d+\.\d+)", image.rsplit(":", 1)[-1]) if image else None
+
+    return match.group(1) if match else None
 
 
 def teardown(config: Config, state_path: str) -> None:

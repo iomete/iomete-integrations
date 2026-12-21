@@ -466,6 +466,9 @@ class IometeClient:
             },
         }
 
+        if self.config.spark_image:
+            payload["image"] = self.config.spark_image
+
         logger.info("Creating compute cluster - %r ", name)
 
         self._call(

@@ -70,7 +70,7 @@ To only ensure resources (without running tests):
 
 ```shell
 python scripts/ci/provision.py provision   # create compute + catalog, start, wait
-python scripts/ci/provision.py healthcheck  # start compute if stopped, then SELECT 1
+python scripts/ci/provision.py healthcheck  # start compute if stopped, then select version()
 ```
 
 ### Iterating on a single test locally
