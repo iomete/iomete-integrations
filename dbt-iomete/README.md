@@ -134,8 +134,31 @@ as `days(event_time)` and `bucket(16, event_id)` are supported. If you omit `par
 the current result replaces every row in the target table.
 
 The overwrite is one atomic Iceberg operation. Values map to target columns by name rather
-than source position, and a target column missing from the current model result receives
-`NULL`.
+than source position.
+
+#### Remove or rename a column
+
+With the default `on_schema_change: ignore`, dbt leaves the table's columns as they are. If
+the model no longer returns a column that the table has, for example after you remove or
+rename it, the incremental run fails and names the missing columns. This applies to every
+strategy.
+
+To keep the column and write `NULL` to it for new rows, set `append_new_columns`:
+
+```sql
+{{ config(
+    materialized='incremental',
+    on_schema_change='append_new_columns'
+) }}
+```
+
+Use `sync_all_columns` to drop the column from the table instead, or run the model with
+`--full-refresh` to rebuild the table.
+
+With `ignore`, column names match regardless of case, as they do in Spark by default, so a
+model that renames `id` to `ID` keeps writing to `id`. Incremental models do not support
+`spark.sql.caseSensitive` set to `true`: a column renamed only by case then fails the run,
+and with `delete+insert` only after the delete has run.
 
 ### Snapshots
 

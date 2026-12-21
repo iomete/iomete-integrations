@@ -236,6 +236,18 @@ def _squash(sql):
     return re.sub(r'\s+', ' ', sql).strip()
 
 
+class _CompilerError(Exception):
+    pass
+
+
+def _raise_compiler_error(message):
+    raise _CompilerError(message)
+
+
+def _validate_on_schema_change(on_schema_change, default):
+    return on_schema_change if on_schema_change in ['ignore', 'fail', 'append_new_columns', 'sync_all_columns'] else default
+
+
 def _make_temp_relation(relation, suffix='__dbt_tmp'):
     def _raise_return(value):
         raise _MacroReturn(value)
@@ -273,12 +285,18 @@ class TestIncrementalStrategyMacros(unittest.TestCase):
         def _return(value):
             raise _MacroReturn(value)
 
+        self.config = {'on_schema_change': 'append_new_columns'}
         self.default_context = {
             'adapter': adapter,
-            'config': mock.Mock(),
-            'exceptions': mock.Mock(),
+            'config': SimpleNamespace(get=lambda key, default=None: self.config.get(key, default)),
+            'exceptions': SimpleNamespace(raise_compiler_error=_raise_compiler_error),
+            'model': {'name': 'my_model'},
+            'incremental_validate_on_schema_change': _validate_on_schema_change,
             'return': _return,
         }
+        self.default_context['dbt_iomete_validate_no_removed_columns'] = self.jinja_env.get_template(
+            'materializations/incremental/validate.sql',
+            globals=self.default_context).module.dbt_iomete_validate_no_removed_columns
 
     def _get_incremental_sql(self, strategy, unique_key=None, incremental_predicates=None):
         template = self.jinja_env.get_template(
@@ -354,6 +372,47 @@ class TestIncrementalStrategyMacros(unittest.TestCase):
         sql = self._get_incremental_sql('insert_overwrite')
 
         self.assertIn('select `id`, `country`, `msg`, NULL AS `only_in_target`', sql)
+
+    def _rename_source_columns(self, names):
+        get_columns = self.default_context['adapter'].get_columns_in_relation
+        self.default_context['adapter'].get_columns_in_relation = lambda relation: (
+            [mock.Mock(quoted='`{}`'.format(name)) for name in names] if relation == self.source
+            else get_columns(relation))
+
+    def test_insert_matches_columns_renamed_only_by_case(self):
+        # Spark resolves column names case-insensitively, so `ID` still writes `id`
+        self._rename_source_columns(['ID', 'Country', 'MSG'])
+
+        self.assertEqual(self._get_incremental_sql('append'), self.expected_insert)
+
+    def test_merge_matches_columns_renamed_only_by_case(self):
+        self._rename_source_columns(['ID', 'Country', 'MSG'])
+        self.default_context['get_merge_update_columns'] = (
+            lambda update_columns, exclude_columns, dest_columns: [c.quoted for c in dest_columns])
+        template = self.jinja_env.get_template(
+            'materializations/incremental/strategies.sql', globals=self.default_context)
+
+        sql = _squash(template.module.iomete__get_merge_sql(self.target, self.source, 'id', None, None))
+
+        self.assertIn('when matched then update set `id` = DBT_INTERNAL_SOURCE.`id`, '
+                      '`country` = DBT_INTERNAL_SOURCE.`country`, `msg` = DBT_INTERNAL_SOURCE.`msg` ', sql)
+        self.assertIn('when not matched then insert (`id`, `country`, `msg`) values ( '
+                      'DBT_INTERNAL_SOURCE.`id`, DBT_INTERNAL_SOURCE.`country`, DBT_INTERNAL_SOURCE.`msg` )', sql)
+
+    def test_ignore_with_removed_column_fails_before_any_sql_for_every_strategy(self):
+        self.config['on_schema_change'] = 'ignore'
+        self.default_context['get_merge_update_columns'] = (
+            lambda update_columns, exclude_columns, dest_columns: [c.quoted for c in dest_columns])
+        self.default_context['get_merge_sql'] = lambda *args, **kwargs: self.jinja_env.get_template(
+            'materializations/incremental/strategies.sql').module.iomete__get_merge_sql(*args, **kwargs)
+
+        for strategy in ['append', 'insert_overwrite', 'delete+insert', 'merge']:
+            with self.subTest(strategy=strategy):
+                with self.assertRaises(_CompilerError) as raised:
+                    self._get_incremental_sql(strategy, unique_key='id')
+
+                self.assertIn('missing columns that exist in my_target: only_in_target.',
+                              str(raised.exception))
 
 
 class TestIncrementalMaterialization(unittest.TestCase):
@@ -445,6 +504,61 @@ class TestIncrementalStrategyValidation(unittest.TestCase):
                     self.exceptions.reset_mock()
                     self.assertIn("We only support 'iceberg' file format",
                                   self._validate(strategy, file_format=file_format))
+
+
+class TestRemovedColumnsValidation(unittest.TestCase):
+    """on_schema_change='ignore' fails when the model drops a column the table still has."""
+
+    target_columns = ['`id`', '`keep_col`', '`dropped_col`']
+
+    def setUp(self):
+        jinja_env = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                                extensions=['jinja2.ext.do', ])
+        self.config = {}
+        self.template = jinja_env.get_template(
+            'materializations/incremental/validate.sql',
+            globals={'config': SimpleNamespace(get=lambda key, default=None: self.config.get(key, default)),
+                     'exceptions': SimpleNamespace(raise_compiler_error=_raise_compiler_error),
+                     'incremental_validate_on_schema_change': _validate_on_schema_change,
+                     'model': {'name': 'my_model'}})
+
+    def _validate(self, on_schema_change, source_columns):
+        self.config['on_schema_change'] = on_schema_change
+        try:
+            self.template.module.dbt_iomete_validate_no_removed_columns(
+                'my_target', self.target_columns, ['`{}`'.format(name) for name in source_columns])
+        except _CompilerError as error:
+            return str(error)
+        return None
+
+    def test_ignore_with_removed_column_raises_naming_it(self):
+        message = self._validate('ignore', ['id', 'keep_col'])
+
+        self.assertEqual(
+            message,
+            "Incremental model my_model is missing columns that exist in my_target: dropped_col. "
+            "on_schema_change is 'ignore', which does not allow removing columns. "
+            "Use 'append_new_columns' to keep them (new rows get NULL), "
+            "'sync_all_columns' to drop them, or run with --full-refresh.")
+
+    def test_ignore_with_renamed_column_lists_every_missing_column(self):
+        message = self._validate('ignore', ['id', 'keep_col_renamed', 'dropped_col_renamed'])
+
+        self.assertIn('my_target: keep_col, dropped_col.', message)
+
+    def test_ignore_with_only_new_columns_passes(self):
+        self.assertIsNone(self._validate('ignore', ['id', 'keep_col', 'dropped_col', 'new_col']))
+
+    def test_ignore_compares_names_case_insensitively(self):
+        self.assertIsNone(self._validate('ignore', ['ID', 'Keep_Col', 'DROPPED_COL']))
+
+    def test_unset_on_schema_change_means_ignore(self):
+        self.assertIsNotNone(self._validate(None, ['id', 'keep_col']))
+
+    def test_other_modes_allow_removed_columns(self):
+        for on_schema_change in ['append_new_columns', 'sync_all_columns', 'fail']:
+            with self.subTest(on_schema_change=on_schema_change):
+                self.assertIsNone(self._validate(on_schema_change, ['id', 'keep_col']))
 
 
 class TestSnapshotMergeMacro(unittest.TestCase):
