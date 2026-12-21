@@ -9,7 +9,6 @@ from dbt.adapters.exceptions import FailedToConnectError
 from dbt.exceptions import DbtProfileError
 from dbt_common.exceptions import DbtRuntimeError
 from dbt_common.context import set_invocation_context
-from dbt_common.utils.executor import MultiThreadedExecutor, SingleThreadedExecutor
 from dbt.adapters.iomete import SparkAdapter
 from dbt.adapters.iomete.connections import SparkConnectionManager
 from pyhive.exc import OperationalError
@@ -173,105 +172,9 @@ class TestSparkAdapter(unittest.TestCase):
         with self.assertRaises(DbtRuntimeError):
             config_from_parts_or_dicts(self.project_cfg, profile)
 
-    def test_list_relations_threads_defaults_to_100(self):
-        # Listing is decoupled from dbt `threads` and defaults to 100.
-        set_invocation_context({})
-        config = self._get_target_http(self.project_cfg, {'threads': 1})
-        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        self.assertEqual(config.credentials.list_relations_threads, 100)
-        with adapter._list_relations_executor() as tpe:
-            self.assertIsInstance(tpe, MultiThreadedExecutor)
-            self.assertEqual(tpe._max_workers, 100)
-
-    def test_list_relations_threads_can_be_overridden(self):
-        set_invocation_context({})
-        config = self._get_target_http(
-            self.project_cfg, {'threads': 1, 'list_relations_threads': 16}
-        )
-        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        with adapter._list_relations_executor() as tpe:
-            self.assertIsInstance(tpe, MultiThreadedExecutor)
-            self.assertEqual(tpe._max_workers, 16)
-
-    def test_list_relations_threads_respects_single_threaded_flag(self):
-        set_invocation_context({})
-        config = self._get_target_http(
-            self.project_cfg, {'list_relations_threads': 16}
-        )
-        config.args.single_threaded = True
-        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        with adapter._list_relations_executor() as tpe:
-            self.assertIsInstance(tpe, SingleThreadedExecutor)
-
-    def test_list_relations_threads_rejects_non_positive(self):
-        with self.assertRaises(DbtRuntimeError):
-            self._get_target_http(self.project_cfg, {'list_relations_threads': 0})
-
-    def _list_relations_with_describe_errors(self, table_names, view_names, describe_errors):
-        set_invocation_context({})
-        config = self._get_target_http(self.project_cfg)
-        adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        # Run the fan-out synchronously so the test needs no live connection.
-        config.args.single_threaded = True
-
-        schema_relation = adapter.Relation.create(schema='analytics')
-
-        def fake_execute_macro(macro_name, kwargs=None):
-            if macro_name == 'list_tables':
-                return [{'tableName': name, 'isTemporary': False} for name in table_names + view_names]
-            if macro_name == 'list_views':
-                return [{'viewName': name, 'isTemporary': False} for name in view_names]
-            raise AssertionError(f"unexpected macro {macro_name}")
-
-        def fake_build(schema_relation, identifier, rel_type):
-            if identifier in describe_errors:
-                raise describe_errors[identifier]
-            return adapter.Relation.create(
-                schema=schema_relation.schema, identifier=identifier, type=rel_type, provider='iceberg'
-            )
-
-        with mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro), \
-                mock.patch.object(adapter, '_build_relation_with_columns', side_effect=fake_build):
-            return {relation.identifier: relation
-                    for relation in adapter.list_relations_without_caching(schema_relation)}
-
-    def test_list_relations_leaves_out_relations_dropped_mid_listing(self):
-        for message in (
-            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `analytics`.`dropped` cannot be found.",
-            "Table or view not found: analytics.dropped",
-            "org.apache.iceberg.exceptions.NoSuchTableException: Table does not exist: analytics.dropped",
-        ):
-            with self.subTest(message=message):
-                relations = self._list_relations_with_describe_errors(
-                    ['good_table', 'dropped_table'], ['dropped_view'],
-                    {'dropped_table': DbtRuntimeError(message), 'dropped_view': DbtRuntimeError(message)},
-                )
-
-                self.assertEqual(set(relations), {'good_table'})
-
-    def test_list_relations_keeps_relations_that_fail_to_describe(self):
-        with mock.patch('dbt.adapters.iomete.impl.logger') as logger:
-            relations = self._list_relations_with_describe_errors(
-                ['good_table', 'broken_table'], ['broken_view'],
-                {'broken_table': DbtRuntimeError("Connection reset by peer"),
-                 'broken_view': ConnectionError("getaddrinfo failed")},
-            )
-
-        self.assertEqual(set(relations), {'good_table', 'broken_table', 'broken_view'})
-        self.assertEqual(relations['good_table'].provider, 'iceberg')
-
-        table = relations['broken_table']
-        self.assertEqual(table.type, RelationType.Table)
-        self.assertIsNone(table.provider)
-        self.assertIsNone(table.is_iceberg)
-        self.assertIsNone(table.table_fields)
-
-        self.assertEqual(relations['broken_view'].type, RelationType.View)
-
-        warnings = ' '.join(str(call) for call in logger.warning.call_args_list)
-        self.assertIn('broken_table', warnings)
-        self.assertIn('Connection reset by peer', warnings)
-        self.assertIn('broken_view', warnings)
+    def test_profile_ignores_removed_list_relations_threads(self):
+        config = self._get_target_http(self.project_cfg, {'list_relations_threads': 100})
+        self.assertFalse(hasattr(config.credentials, 'list_relations_threads'))
 
     def test_list_relations_returns_empty_for_missing_schema(self):
         # dbt lists schemas it is about to create, so a missing schema must not raise.
@@ -303,7 +206,6 @@ class TestSparkAdapter(unittest.TestCase):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        config.args.single_threaded = True
         schema_relation = adapter.Relation.create(schema='analytics')
 
         for message in (
@@ -318,10 +220,7 @@ class TestSparkAdapter(unittest.TestCase):
                 raise AssertionError(f"unexpected macro {macro_name}")
 
             with self.subTest(message=message), \
-                    mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro), \
-                    mock.patch.object(adapter, '_build_relation_with_columns',
-                                      side_effect=lambda schema_relation, identifier, rel_type:
-                                      adapter.Relation.create(identifier=identifier, type=rel_type)):
+                    mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro):
                 relations = adapter.list_relations_without_caching(schema_relation)
 
                 self.assertEqual([(rel.identifier, rel.type) for rel in relations],
@@ -342,14 +241,12 @@ class TestSparkAdapter(unittest.TestCase):
             with self.assertRaises(DbtRuntimeError):
                 adapter.list_relations_without_caching(schema_relation)
 
-    def _catalog_with_failing_describe(self, broken_table_fields):
+    def test_catalog_leaves_out_columns_of_relations_that_fail_to_describe(self):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        good = adapter.Relation.create(schema='analytics', identifier='good_table', type=RelationType.Table,
-                                       table_fields=[])
-        broken = adapter.Relation.create(schema='analytics', identifier='broken_table', type=RelationType.Table,
-                                         table_fields=broken_table_fields)
+        good = adapter.Relation.create(schema='analytics', identifier='good_table', type=RelationType.Table)
+        broken = adapter.Relation.create(schema='analytics', identifier='broken_table', type=RelationType.Table)
 
         def fake_columns_for_catalog(relation):
             if relation is broken:
@@ -357,73 +254,38 @@ class TestSparkAdapter(unittest.TestCase):
             return [{'table_name': relation.identifier, 'column_name': 'id', 'column_type': 'int'}]
 
         with mock.patch.object(adapter, 'list_relations', return_value=[broken, good]), \
-                mock.patch.object(adapter, '_get_columns_for_catalog', side_effect=fake_columns_for_catalog):
-            return adapter._get_one_catalog(mock.Mock(database=None), ['analytics'], set())
-
-    def test_catalog_leaves_out_columns_of_relations_that_failed_to_describe_while_listing(self):
-        catalog = self._catalog_with_failing_describe(broken_table_fields=None)
+                mock.patch.object(adapter, '_get_columns_for_catalog', side_effect=fake_columns_for_catalog), \
+                mock.patch('dbt.adapters.iomete.impl.logger') as logger:
+            catalog = adapter._get_one_catalog(mock.Mock(database=None), ['analytics'], set())
 
         self.assertEqual([row['table_name'] for row in catalog.rows], ['good_table'])
+        self.assertIn('broken_table', str(logger.warning.call_args))
 
-    def test_catalog_reraises_describe_errors_of_relations_described_while_listing(self):
-        with self.assertRaises(DbtRuntimeError):
-            self._catalog_with_failing_describe(broken_table_fields=[])
-
-    def test_list_relations_types_and_providers(self):
+    def test_list_relations_uses_only_show_tables_and_views(self):
         set_invocation_context({})
         config = self._get_target_http(self.project_cfg)
         adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
-        config.args.single_threaded = True
-
-        def describe_rows(rows):
-            # `col_name`/`data_type` arrive space-padded from the thrift describe.
-            return agate.Table(
-                rows, column_names=['col_name', 'data_type', 'comment']
-            ).rows
-
-        described = {
-            'iceberg_table': describe_rows([
-                ['id', 'int', None],
-                ['', '', None],
-                ['# Detailed Table Information', '', None],
-                ['Provider ', ' iceberg', None],
-            ]),
-            'a_view': describe_rows([
-                ['id', 'int', None],
-                ['', '', None],
-                ['# Detailed Table Information', '', None],
-                ['Type ', ' VIEW', None],
-            ]),
-        }
 
         def fake_execute_macro(macro_name, kwargs=None):
             if macro_name == 'list_tables':
-                return [{'tableName': name, 'isTemporary': False}
-                        for name in ('iceberg_table', 'a_view')]
+                return [{'tableName': name, 'isTemporary': name == 'a_temp_view'}
+                        for name in ('iceberg_table', 'a_view', 'a_temp_view')]
             if macro_name == 'list_views':
-                return [{'viewName': 'a_view', 'isTemporary': False}]
-            if macro_name == 'get_columns_in_relation_raw':
-                return described[kwargs['relation'].identifier]
+                return [{'viewName': 'a_view', 'isTemporary': False},
+                        {'viewName': 'a_temp_view', 'isTemporary': True}]
             raise AssertionError(f"unexpected macro {macro_name}")
 
         schema_relation = adapter.Relation.create(schema='analytics')
 
-        with mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro):
+        with mock.patch.object(adapter, 'execute_macro', side_effect=fake_execute_macro) as execute_macro:
             relations = {rel.identifier: rel
                          for rel in adapter.list_relations_without_caching(schema_relation)}
 
+        self.assertEqual([call.args[0] for call in execute_macro.call_args_list], ['list_tables', 'list_views'])
         self.assertEqual(set(relations), {'iceberg_table', 'a_view'})
-
-        table = relations['iceberg_table']
-        self.assertEqual(table.type, RelationType.Table)
-        self.assertEqual(table.provider, 'iceberg')
-        self.assertTrue(table.is_iceberg)
-        self.assertEqual([column.column for column in table.table_fields], ['id'])
-
-        view = relations['a_view']
-        self.assertEqual(view.type, RelationType.View)
-        self.assertIsNone(view.provider)
-        self.assertFalse(view.is_iceberg)
+        self.assertEqual(relations['iceberg_table'].type, RelationType.Table)
+        self.assertEqual(relations['a_view'].type, RelationType.View)
+        self.assertEqual(relations['a_view'].schema, 'analytics')
 
     def _connect_configuration(self, extra_output=None):
         config = self._get_target_http(self.project_cfg, extra_output)
@@ -491,3 +353,68 @@ class TestSparkAdapter(unittest.TestCase):
 
                 execute_macro.assert_called_once_with('describe_temp_view', kwargs={'relation': staging})
                 self.assertEqual([(column.column, column.dtype) for column in columns], [('id', 'int')])
+
+
+def _describe_rows(rows):
+    # `col_name`/`data_type` arrive space-padded from the thrift describe.
+    return agate.Table(rows, column_names=['col_name', 'data_type', 'comment']).rows
+
+
+class TestGetProvider(unittest.TestCase):
+
+    def setUp(self):
+        set_invocation_context({})
+        config = config_from_parts_or_dicts(
+            {'name': 'X', 'version': '0.1', 'profile': 'test', 'project-root': '/tmp/dbt/does-not-exist',
+             'config-version': 2},
+            {'outputs': {'test': {'type': 'iomete', 'host': 'iomete.com', 'dataplane': 'spark-resource',
+                                  'lakehouse': 'dbt', 'user': 'user1', 'token': 'abc123', 'schema': 'analytics'}},
+             'target': 'test'},
+        )
+        self.adapter = SparkAdapter(config, multiprocessing.get_context("spawn"))
+        self.relation = self.adapter.Relation.create(schema='analytics', identifier='orders', type='table')
+        self.execute_macro = mock.patch.object(self.adapter, 'execute_macro').start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_get_provider_describes_on_demand(self):
+        for rows, provider in (
+            ([['Provider ', ' iceberg', None]], 'iceberg'),
+            ([['Provider', 'PARQUET', None]], 'parquet'),
+            ([['Type', 'VIEW', None]], None),
+        ):
+            with self.subTest(provider=provider):
+                self.execute_macro.return_value = _describe_rows(
+                    [['id', 'int', None], ['', '', None], ['# Detailed Table Information', '', None]] + rows
+                )
+                self.assertEqual(self.adapter.get_provider(self.relation), provider)
+                self.execute_macro.assert_called_with(
+                    'get_columns_in_relation_raw', kwargs={'relation': self.relation}
+                )
+
+    def test_get_provider_ignores_a_column_named_provider(self):
+        self.execute_macro.return_value = _describe_rows([
+            ['Provider', 'string', None],
+            ['', '', None],
+            ['# Detailed Table Information', '', None],
+            ['Provider', 'iceberg', None],
+        ])
+
+        self.assertEqual(self.adapter.get_provider(self.relation), 'iceberg')
+
+    def test_get_provider_ignores_a_partition_column_named_provider(self):
+        self.execute_macro.return_value = _describe_rows([
+            ['Provider', 'string', None],
+            ['# Partition Information', '', None],
+            ['# col_name', 'data_type', 'comment'],
+            ['Provider', 'string', None],
+            ['', '', None],
+            ['# Detailed Table Information', '', None],
+            ['Provider', 'iceberg', None],
+        ])
+
+        self.assertEqual(self.adapter.get_provider(self.relation), 'iceberg')
+
+    def test_get_provider_raises_the_describe_error(self):
+        self.execute_macro.side_effect = DbtRuntimeError('TABLE_OR_VIEW_NOT_FOUND')
+        with self.assertRaisesRegex(DbtRuntimeError, 'TABLE_OR_VIEW_NOT_FOUND'):
+            self.adapter.get_provider(self.relation)
