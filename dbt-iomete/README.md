@@ -228,6 +228,11 @@ For example, this is what happens when the table has `amount` and the model now 
 | `on_schema_change: fail` | Values go into `amount`. The run fails only if the type also changed. | The run fails. |
 | Snapshot | Values go into `amount`. | `AMOUNT` is added. `amount` stays, and new rows get `NULL` in it. |
 
+Seeds follow the same rule. If a `column_types` key differs from the CSV header only by case,
+the type applies with `false`. With `true`, dbt warns that it ignores the key and infers the type.
+A key in the exact case always wins, and with `false` a seed fails before its table is dropped if
+two other keys match the same CSV column.
+
 `merge_update_columns` and `merge_exclude_columns` ignore case with both values. With `true`,
 Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails. The same
 goes for a snapshot's `check_cols`: with `true`, write each name in the case the snapshot query

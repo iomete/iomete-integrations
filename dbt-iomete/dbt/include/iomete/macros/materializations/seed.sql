@@ -15,7 +15,7 @@
 {% macro iomete__load_csv_rows(model, agate_table) %}
 
   {% set batch_size = get_batch_size() %}
-  {% set column_override = model['config'].get('column_types', {}) %}
+  {% set column_override = config.get('column_types', {}) %}
 
   {% set statements = [] %}
 
@@ -52,7 +52,7 @@
 
 
 {% macro iomete__create_csv_table(model, agate_table) %}
-  {%- set column_override = model['config'].get('column_types', {}) -%}
+  {%- set column_override = config.get('column_types', {}) -%}
   {%- set quote_seed_column = model['config'].get('quote_columns', None) -%}
 
   {% set sql %}

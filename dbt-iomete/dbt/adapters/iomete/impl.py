@@ -1,7 +1,8 @@
+import os
 import re
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Union, Iterable, Type
+from typing import Optional, List, Dict, Any, Union, Iterable, Mapping, Set, Type
 import agate
 from dbt.adapters.contracts.connection import AdapterResponse
 from dbt.adapters.contracts.relation import RelationType
@@ -237,6 +238,49 @@ class SparkAdapter(SQLAdapter):
             return None
 
         return case_only_match
+
+    def pre_model_hook(self, config: Mapping[str, Any]) -> None:
+        node = getattr(config, "model", None)
+        is_seed = getattr(node, "resource_type", None) == "seed"
+
+        # `dbt clone` calls this hook too, but never loads the CSV
+        if is_seed and node.config.column_types and self.config.args.which != "clone":
+            node.config.column_types = self._match_seed_column_types(node)
+
+    def _match_seed_column_types(self, seed: Any) -> Dict[str, Any]:
+        """Rename the `column_types` keys to the CSV's spelling, which is the only one dbt-core looks up."""
+        column_types = seed.config.column_types
+        header = self._read_seed_header(seed) or set()
+        keys: Dict[str, str] = {}
+
+        for key in column_types:
+            column = self.match_column(key, header) or key
+            if column != key and column in column_types:
+                column = key
+
+            if column in keys:
+                raise DbtRuntimeError(
+                    f"Seed '{seed.name}' has two column_types keys for the CSV column '{column}': "
+                    f"'{keys[column]}' and '{key}'. Keep only one of them."
+                )
+            keys[column] = key
+
+        return {column: column_types[key] for column, key in keys.items()}
+
+    def _read_seed_header(self, seed: Any) -> Optional[Set[str]]:
+        from dbt.context.providers import ProviderContext
+
+        # The same lookup as ProviderContext.load_agate_table, which reads the CSV after this hook
+        package_path = (
+            os.path.join(self.config.packages_install_path, seed.package_name)
+            if seed.package_name != self.config.project_name
+            else "."
+        )
+        path = os.path.join(self.config.project_root, package_path, seed.original_file_path)
+        if not os.path.exists(path):
+            path = os.path.join(seed.root_path, seed.original_file_path)
+
+        return ProviderContext._read_csv_header(path, seed.config.delimiter)
 
     def get_relation(
             self, database: str, schema: str, identifier: str

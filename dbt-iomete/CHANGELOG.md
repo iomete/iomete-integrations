@@ -28,6 +28,7 @@
 - Fixed snapshots failing after a column was removed from the snapshot query. The column now stays in the snapshot table, and new rows get `NULL` in it.
 - Fixed snapshots with `hard_deletes: new_record` failing from the second run when the custom `dbt_is_deleted` name contained a capital letter.
 - Fixed snapshots failing after `hard_deletes` changed from `new_record` to `ignore` or `invalidate`. New rows now get `'False'` in the `dbt_is_deleted` column, so deletions are still recorded if you change back to `new_record`.
+- Fixed seeds ignoring a `column_types` key that differed from the CSV header only by case, so that a value such as `00123` could load as `123`. The configured type now applies, so the next `dbt seed` may create the column with that type instead of the inferred one. If two keys match the same CSV column only by case, the seed fails before its table is dropped.
 - dbt-iomete now requires `dbt-adapters>=1.25.0`, up from 1.24.5. The new minimum also stops `on_schema_change: sync_all_columns` from dropping every column when dbt cannot read the model's columns.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
