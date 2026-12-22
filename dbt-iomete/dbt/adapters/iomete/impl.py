@@ -257,6 +257,20 @@ class SparkAdapter(SQLAdapter):
         columns = self.parse_describe_extended(relation, rows)
         return columns
 
+    def get_missing_columns(self, from_relation: Relation, to_relation: Relation) -> List[SparkColumn]:
+        to_names = [column.name for column in self.get_columns_in_relation(to_relation)]
+
+        return [column for column in self.get_columns_in_relation(from_relation)
+                if self.match_column(column.name, to_names) is None]
+
+    def assert_valid_snapshot_target_given_strategy(
+            self, relation: Relation, column_names: Dict[str, str], strategy: Dict[str, Any]
+    ) -> None:
+        # The base check looks up this name, as configured, among the table's lowercased names.
+        column_names = {key: name.lower() if key == "dbt_is_deleted" else name for key, name in column_names.items()}
+
+        super().assert_valid_snapshot_target_given_strategy(relation, column_names, strategy)
+
     def _get_columns_of_temp_table(self, relation: Relation) -> List[SparkColumn]:
         try:
             desc_table_columns = self.execute_macro(

@@ -226,9 +226,12 @@ For example, this is what happens when the table has `amount` and the model now 
 | `on_schema_change: append_new_columns` | Values go into `amount`. | `AMOUNT` is added. `amount` stays, and new rows get `NULL` in it. |
 | `on_schema_change: sync_all_columns` | Values go into `amount`. Its type still changes when the model changes it. | `AMOUNT` is added. `amount` is dropped with its values. |
 | `on_schema_change: fail` | Values go into `amount`. The run fails only if the type also changed. | The run fails. |
+| Snapshot | Values go into `amount`. | `AMOUNT` is added. `amount` stays, and new rows get `NULL` in it. |
 
 `merge_update_columns` and `merge_exclude_columns` ignore case with both values. With `true`,
-Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails.
+Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails. The same
+goes for a snapshot's `check_cols`: with `true`, write each name in the case the snapshot query
+returns.
 
 #### Change the setting on an existing project
 
@@ -290,5 +293,15 @@ alter table my_schema.my_snapshot set tblproperties (
   'write.metadata.previous-versions-max' = '100'
 )
 ```
+
+#### Remove a column from a snapshot
+
+When the snapshot query no longer returns a column, the column stays in the snapshot table with
+its history, and new rows get `NULL` in it. Remove the column from `check_cols` too if it is
+listed there, or the run fails.
+
+A new column in a `check` snapshot that compares it gives every row a new version. If the
+snapshot also sets `updated_at` and those values have not changed since the last run, the new
+versions get the same ID as the old ones and the run can fail.
 
 For more information, consult [the docs](https://iomete.com/docs/guides/dbt/getting-started-with-iomete-dbt).

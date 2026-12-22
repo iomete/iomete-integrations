@@ -12,8 +12,15 @@
 {%- endmacro %}
 
 
+{% macro iomete__snapshot_check_column_exists(column_name, existing_columns) -%}
+    {{ return(adapter.match_column(column_name, existing_columns) is not none) }}
+{%- endmacro %}
+
+
 {% macro iomete__snapshot_merge_sql(target, source, insert_cols) -%}
     {%- set columns = config.get("snapshot_table_column_names") or get_snapshot_table_column_names() -%}
+    {%- set target_cols = adapter.get_columns_in_relation(target) | map(attribute='quoted') | list -%}
+    {%- set is_deleted_col = adapter.match_column(adapter.quote(columns.dbt_is_deleted), target_cols) -%}
 
     merge into {{ target }} as DBT_INTERNAL_DEST
     using {{ source }} as DBT_INTERNAL_SOURCE
@@ -31,15 +38,55 @@
 
     when not matched
      and DBT_INTERNAL_SOURCE.dbt_change_type = 'insert'
-        then insert *
+        then insert ({{ target_cols | join(', ') }})
+        values (
+          {%- for col in target_cols %}
+            {%- if adapter.match_column(col, insert_cols) %}
+            DBT_INTERNAL_SOURCE.{{ col }}
+            {%- elif col == is_deleted_col %}
+            {#-- with NULL, a later run with hard_deletes: new_record would miss the row's deletion --#}
+            'False'
+            {%- else %}
+            NULL
+            {%- endif %}{{ ',' if not loop.last }}
+          {%- endfor %}
+        )
     ;
+{% endmacro %}
+
+
+{#-- dbt picks the source of each deletion-record value by the exact column name --#}
+{% macro iomete_use_target_column_names(sql, target_relation) %}
+    {%- set target_names = adapter.get_columns_in_relation(target_relation) | map(attribute='name') | list -%}
+    {%- set select_columns = [] -%}
+    {%- set renamed_columns = [] -%}
+    {%- for name in get_columns_in_query(sql) -%}
+        {%- set target_name = adapter.match_column(name, target_names) or name -%}
+        {%- do select_columns.append(adapter.quote(name) ~ ' as ' ~ adapter.quote(target_name)) -%}
+        {%- if name != target_name -%}
+            {%- do renamed_columns.append(name) -%}
+        {%- endif -%}
+    {%- endfor -%}
+
+    {%- if not renamed_columns -%}
+        {{ return(sql) }}
+    {%- endif -%}
+
+    {%- set renamed_sql %}
+        select {{ select_columns | join(', ') }} from (
+            {{ sql }}
+        ) subq
+    {%- endset -%}
+
+    {{ return(renamed_sql) }}
 {% endmacro %}
 
 
 {% macro iomete_build_snapshot_staging_table(strategy, sql, target_relation) %}
     {%- set tmp_relation = make_temp_relation(target_relation).incorporate(type='view') -%}
 
-    {% set select = snapshot_staging_table(strategy, sql, target_relation) %}
+    {% set source_sql = iomete_use_target_column_names(sql, target_relation) if strategy.hard_deletes == 'new_record' else sql %}
+    {% set select = snapshot_staging_table(strategy, source_sql, target_relation) %}
 
     {% call statement('build_snapshot_staging_relation') %}
         {{ create_table_as(True, tmp_relation, select) }}
@@ -127,12 +174,11 @@
       {% do adapter.expand_target_column_types(from_relation=staging_table,
                                                to_relation=target_relation) %}
 
-      {% set remove_columns = ['dbt_change_type', 'DBT_CHANGE_TYPE', 'dbt_unique_key', 'DBT_UNIQUE_KEY'] %}
+      {% set remove_columns = ['dbt_change_type', 'dbt_unique_key'] %}
       {#-- a list unique_key (dbt 1.9+) stages one dbt_unique_key_<n> column per key --#}
       {% if unique_key | is_list %}
           {% for key in strategy.unique_key %}
               {% do remove_columns.append('dbt_unique_key_' + loop.index|string) %}
-              {% do remove_columns.append('DBT_UNIQUE_KEY_' + loop.index|string) %}
           {% endfor %}
       {% endif %}
 
@@ -142,14 +188,10 @@
 
       {% do create_columns(target_relation, missing_columns) %}
 
-      {% set source_columns = adapter.get_columns_in_relation(staging_table)
+      {% set quoted_source_columns = adapter.get_columns_in_relation(staging_table)
                                    | rejectattr('name', 'in', remove_columns)
+                                   | map(attribute='quoted')
                                    | list %}
-
-      {% set quoted_source_columns = [] %}
-      {% for column in source_columns %}
-        {% do quoted_source_columns.append(adapter.quote(column.name)) %}
-      {% endfor %}
 
       {% set final_sql = snapshot_merge_sql(
             target = target_relation,

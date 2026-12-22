@@ -720,6 +720,7 @@ class TestSnapshotMergeMacro(unittest.TestCase):
     def setUp(self):
         # snapshot.sql holds a `{% materialization %}` block, which plain Jinja cannot parse
         from dbt_common.clients.jinja import get_environment
+        from dbt.adapters.iomete import SparkColumn
 
         jinja_env = get_environment()
         jinja_env.loader = FileSystemLoader('dbt/include/iomete/macros')
@@ -729,6 +730,10 @@ class TestSnapshotMergeMacro(unittest.TestCase):
         config.get = lambda key, default=None: self.config.get(key, default)
 
         template = jinja_env.get_template('materializations/snapshot.sql', globals={
+            'adapter': SimpleNamespace(
+                quote=lambda name: f'`{name}`',
+                get_columns_in_relation=lambda relation: [SparkColumn(name, 'int') for name in ('id', 'removed`col')],
+                match_column=_match_column),
             'config': config,
             'get_snapshot_table_column_names': lambda: {'dbt_scd_id': 'dbt_scd_id',
                                                         'dbt_valid_to': 'dbt_valid_to'},
@@ -736,7 +741,7 @@ class TestSnapshotMergeMacro(unittest.TestCase):
         self.merge_sql = template.module.dbt_macro__iomete__snapshot_merge_sql
 
     def test_default_column_names(self):
-        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', []))
+        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', ['`id`']))
 
         self.assertEqual(sql,
                          'merge into my_snapshot as DBT_INTERNAL_DEST '
@@ -746,12 +751,12 @@ class TestSnapshotMergeMacro(unittest.TestCase):
                          "and DBT_INTERNAL_SOURCE.dbt_change_type in ('update', 'delete') "
                          'then update set dbt_valid_to = DBT_INTERNAL_SOURCE.dbt_valid_to '
                          "when not matched and DBT_INTERNAL_SOURCE.dbt_change_type = 'insert' "
-                         'then insert * ;')
+                         'then insert (`id`, `removed``col`) values ( DBT_INTERNAL_SOURCE.`id`, NULL ) ;')
 
     def test_custom_column_names(self):
         self.config['snapshot_table_column_names'] = {'dbt_scd_id': 'scd_id', 'dbt_valid_to': 'valid_to'}
 
-        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', []))
+        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', ['`id`']))
 
         self.assertIn('on DBT_INTERNAL_SOURCE.scd_id = DBT_INTERNAL_DEST.scd_id', sql)
         self.assertIn('and DBT_INTERNAL_DEST.valid_to is null', sql)
@@ -763,7 +768,7 @@ class TestSnapshotMergeMacro(unittest.TestCase):
         # current rows hold the sentinel instead of null, so the update must match on either
         self.config['dbt_valid_to_current'] = "to_timestamp('9999-12-31')"
 
-        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', []))
+        sql = _squash(self.merge_sql('my_snapshot', 'my_snapshot__dbt_tmp', ['`id`']))
 
         self.assertIn("when matched and ( DBT_INTERNAL_DEST.dbt_valid_to = to_timestamp('9999-12-31') "
                       'or DBT_INTERNAL_DEST.dbt_valid_to is null )', sql)
