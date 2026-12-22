@@ -60,6 +60,12 @@ iomete:
       # optional: Spark settings applied to the dbt session
       server_side_parameters:
         spark.sql.shuffle.partitions: "200"
+      # optional: connection retries and network timeouts (defaults shown)
+      connect_retries: 0
+      connect_timeout: 120
+      retry_all: false
+      request_timeout: 120
+      fetch_timeout: 3600
 ```
 
 `server_side_parameters` applies Spark settings to every dbt session, the same as
@@ -75,6 +81,27 @@ A `SELECT` in a hook that fails while running, such as
       server_side_parameters:
         spark.sql.thriftServer.incrementalCollect: "true"
 ```
+
+`connect_retries` is how many times dbt tries again when it cannot open a connection
+because the lakehouse is not ready (HTTP 502, 503 or 504, for example while it starts) or
+does not answer. It defaults to `0`. `connect_timeout` is the number of seconds dbt waits
+between those attempts. Despite its name, it is not a network timeout. It defaults to
+`120`. Set `retry_all: true` to also retry errors that are not HTTP errors. dbt never
+retries any other HTTP error, such as a rejected login (HTTP 401 or 403) or a lakehouse
+that was not found (HTTP 404), because trying again cannot fix it.
+
+`request_timeout` is how many seconds dbt waits for the lakehouse to answer a single
+request before it fails with an error. It defaults to `120`. `fetch_timeout` does the same
+for requests that fetch query results and defaults to `3600`. Neither timeout limits how
+long a query may run: dbt starts each query in the background and checks on it until it
+finishes, so each request normally gets an answer within seconds. The timeouts only stop
+dbt from waiting forever when the lakehouse goes silent, for example after a network drop.
+They count the time without any data from the lakehouse, so an answer that is still
+arriving is never cut off.
+
+`fetch_timeout` is longer because, with `spark.sql.thriftServer.incrementalCollect` turned
+on, Spark runs a `SELECT` while dbt fetches its results, so a single fetch can take as long
+as the whole query.
 
 ### Incremental strategies
 
