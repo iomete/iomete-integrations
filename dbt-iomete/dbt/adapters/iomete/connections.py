@@ -135,14 +135,18 @@ class IometeHttpClient(THttpClient):
         self._timeout_name = name
         self.setTimeout(self._timeouts[name] * 1000)
 
-    def _timeout_error(self):
-        return ReplyTimeoutError(self._timeout_name, self._timeouts[self._timeout_name])
+    def _raise_timeout(self, exc):
+        # Only an OS-level timeout carries an errno: the network dropped before our own timeout ran out.
+        if exc.errno is not None:
+            raise exc
+
+        raise ReplyTimeoutError(self._timeout_name, self._timeouts[self._timeout_name]) from exc
 
     def flush(self):
         try:
             super().flush()
         except TimeoutError as e:
-            raise self._timeout_error() from e
+            self._raise_timeout(e)
         if self.code != 200:
             try:
                 body = self.read(1024).decode(errors='replace')
@@ -155,7 +159,7 @@ class IometeHttpClient(THttpClient):
         try:
             return super().read(sz)
         except TimeoutError as e:
-            raise self._timeout_error() from e
+            self._raise_timeout(e)
 
 
 class PyhiveConnectionWrapper(object):
@@ -321,7 +325,8 @@ class SparkConnectionManager(SQLConnectionManager):
 
         return DbtRuntimeError(
             f"Lost connection to lakehouse {lakehouse} while running a query "
-            f"({_describe(exc)}). The driver may have restarted or run out of memory."
+            f"({_describe(exc)}). "
+            "The driver may have restarted or run out of memory, or the network connection may have dropped."
         )
 
     def execute(self, sql, auto_begin=False, fetch=False, limit=None):
@@ -459,7 +464,10 @@ def _connect_error(exc: Exception, url: str) -> Tuple[Optional[str], bool]:
             ), True
         return f"Failed to connect to {url}: {exc}", False
     if isinstance(exc, TRANSPORT_ERRORS):
-        return f"No response from {url} ({_describe(exc)}).", True
+        return (
+            f"No response from {url} ({_describe(exc)}). "
+            "Check that the lakehouse is running and that your network connection is stable."
+        ), True
     return None, False
 
 
