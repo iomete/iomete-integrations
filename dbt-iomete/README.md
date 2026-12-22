@@ -105,23 +105,18 @@ as the whole query.
 
 ### Compute sizing
 
-Use a driver node type with at least **4 GiB** of memory for dbt. The default `driver-small`
-node type meets this. Smaller drivers can run out of memory and restart during a run.
+dbt does not need a large driver. We recommend one with at least **4 GiB** of memory, so the
+default `driver-small` node type is a good place to start. Anything smaller can run out of
+memory partway through a run.
 
-Choose a larger driver if your project has more than about 100 models, if dbt runs overlap,
-or if other users share the compute cluster.
+We have tested this with projects of up to 100 models. If yours is larger, or if several dbt
+runs or other users share the same compute cluster, go one size up. Executors depend on how
+much data your models process, and
+[Node Type Sizing](https://iomete.com/resources/user-guide/node-types/node-type-sizing) can
+help you choose them.
 
-If the driver runs out of memory during dbt runs, move to a larger driver. Lowering `threads`
-reduces the load, but it doesn't make a 1 GiB driver large enough.
-
-On IOMETE 4.1.0 and earlier, also set `spark.driver.memoryOverheadFactor` to `0.4` in the
-compute cluster's Spark config. Otherwise the driver has too little memory outside the Java
-heap. If you use dbt-iomete 1.12.0 or earlier, upgrade first: versions 1.8.2 through 1.12.0 open
-a separate connection for every existing table when a run starts, which puts much more load
-on the driver.
-
-Executor size depends on how much data your models process. See
-[Node Type Sizing](https://iomete.com/resources/user-guide/node-types/node-type-sizing).
+If you are on IOMETE 4.1.0 or earlier, also set `spark.driver.memoryOverheadFactor` to `0.4`
+in the compute cluster's Spark config, so the driver has enough memory outside the Java heap.
 
 ### Incremental strategies
 
