@@ -51,6 +51,35 @@ class TestSparkAdapter(unittest.TestCase):
             'target': 'test'
         })
 
+    def _spark_major_version(self, execute):
+        set_invocation_context({})
+        adapter = SparkAdapter(self._get_target_http(self.project_cfg), multiprocessing.get_context("spawn"))
+        with mock.patch.object(adapter, 'execute', side_effect=execute) as executed:
+            return adapter.spark_major_version(), adapter.spark_major_version(), executed.call_count
+
+    def test_spark_major_version_is_read_once(self):
+        for version, major in [('3.5.7 fafd834ef605cb49bbcbfb7e84c138b5b47cd4ca', 3),
+                               ('4.2.1 6577871b5c3ea4482a5c70069ee7021412cb9eb8', 4)]:
+            with self.subTest(version=version):
+                table = agate.Table([[version]], ['version()'])
+
+                self.assertEqual(self._spark_major_version(lambda sql, fetch: (None, table)), (major, major, 1))
+
+    def test_spark_major_version_fails_when_the_query_fails(self):
+        def execute(sql, fetch):
+            raise DbtRuntimeError('connection refused')
+
+        with self.assertRaisesRegex(DbtRuntimeError, '(?s)Could not read the Spark version.*connection refused'):
+            self._spark_major_version(execute)
+
+    def test_spark_major_version_fails_when_the_output_is_not_a_version(self):
+        for rows in [[['unknown']], []]:
+            with self.subTest(rows=rows):
+                table = agate.Table(rows, ['version()'])
+
+                with self.assertRaisesRegex(DbtRuntimeError, 'Could not parse the Spark version'):
+                    self._spark_major_version(lambda sql, fetch: (None, table))
+
     def test_get_adapter_run_info_names_the_iomete_package(self):
         from dbt.adapters.iomete.__version__ import version
 

@@ -18,6 +18,8 @@ from dbt.tests.adapter.incremental.fixtures import (
 )
 from dbt.tests.util import (
     check_relations_equal,
+    get_relation_columns,
+    relation_from_name,
     run_dbt
 )
 
@@ -31,6 +33,55 @@ select 1 as id, 'a' as keep_col, 'x' as dropped_col
 {% endif %}
 """
 
+_MODELS__INCREMENTAL_SYNC_REFUSED_TYPE = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='sync_all_columns') }}
+
+{% if is_incremental() %}
+select 2 as id, 'two' as x, 'y' as added_col
+{% else %}
+select 1 as id, 1 as x, 'old' as removed_col
+{% endif %}
+"""
+
+_MODELS__INCREMENTAL_SYNC_WIDENED_TYPE = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='sync_all_columns') }}
+
+{% if is_incremental() %}
+select 2 as id, cast(2 as bigint) as x, 'y' as added_col
+{% else %}
+select 1 as id, 1 as x, 'old' as removed_col
+{% endif %}
+"""
+
+_MODELS__INCREMENTAL_SYNC_WIDENED_AND_REFUSED_TYPES = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='sync_all_columns') }}
+
+{% if is_incremental() %}
+select 2 as id, cast(2 as bigint) as a, 'two' as b
+{% else %}
+select 1 as id, 1 as a, 1 as b
+{% endif %}
+"""
+
+_MODELS__INCREMENTAL_SYNC_DROPS_PARTITION_COLUMN = """
+{{ config(materialized='incremental', unique_key='id', on_schema_change='sync_all_columns', partition_by=['p']) }}
+
+{% if is_incremental() %}
+select 2 as id, cast(2 as bigint) as a, 'b' as added_col
+{% else %}
+select 1 as id, 1 as a, 'x' as p
+{% endif %}
+"""
+
+_MODELS__INCREMENTAL_RENAMED_BY_CASE = """
+{{{{ config(materialized='incremental', unique_key='id', on_schema_change='{on_schema_change}') }}}}
+
+{{% if is_incremental() %}}
+select 2 as id, {new_x} as X
+{{% else %}}
+select 1 as id, 1 as x
+{{% endif %}}
+"""
 
 class TestIncrementalMergeOnSchemaChange(BaseIncrementalOnSchemaChange):
     @pytest.fixture(scope="class")
@@ -180,3 +231,75 @@ class TestIncrementalDeleteInsertIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
 class TestIncrementalInsertOverwriteIgnoreRemovedColumn(BaseIgnoreRemovedColumn):
     prefix = "insert_overwrite"
     strategy = "insert_overwrite"
+
+
+class TestIncrementalSyncAllColumnsTypeChange:
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "sync_refused_type.sql": _MODELS__INCREMENTAL_SYNC_REFUSED_TYPE,
+            "sync_widened_type.sql": _MODELS__INCREMENTAL_SYNC_WIDENED_TYPE,
+            "sync_widened_and_refused_types.sql": _MODELS__INCREMENTAL_SYNC_WIDENED_AND_REFUSED_TYPES,
+            "sync_drops_partition_column.sql": _MODELS__INCREMENTAL_SYNC_DROPS_PARTITION_COLUMN,
+        }
+
+    def test_refused_type_change_fails_before_changing_the_table(self, project):
+        run_dbt(["run", "--select", "sync_refused_type"])
+        columns_before = get_relation_columns(project.adapter, "sync_refused_type")
+
+        results = run_dbt(["run", "--select", "sync_refused_type"], expect_pass=False)
+
+        assert "Cannot change column type" in results[0].message
+        assert get_relation_columns(project.adapter, "sync_refused_type") == columns_before
+
+    def test_widened_type_change_applies_every_change(self, project):
+        run_dbt(["run", "--select", "sync_widened_type"])
+        run_dbt(["run", "--select", "sync_widened_type"])
+
+        columns = [(name, dtype) for name, dtype, _ in get_relation_columns(project.adapter, "sync_widened_type")]
+        assert columns == [("added_col", "string"), ("id", "int"), ("x", "bigint")]
+
+    def test_type_changes_are_atomic_on_spark_4(self, project):
+        run_dbt(["run", "--select", "sync_widened_and_refused_types"])
+
+        results = run_dbt(["run", "--select", "sync_widened_and_refused_types"], expect_pass=False)
+
+        assert "Cannot change column type" in results[0].message
+        spark_version = project.run_sql("select version()", fetch="one")[0]
+        widened_type = "int" if int(spark_version.split(".")[0]) >= 4 else "bigint"
+        columns = [(name, dtype) for name, dtype, _ in
+                   get_relation_columns(project.adapter, "sync_widened_and_refused_types")]
+        assert columns == [("a", widened_type), ("b", "int"), ("id", "int")]
+
+
+    def test_refused_drop_fails_after_the_other_changes(self, project):
+        run_dbt(["run", "--select", "sync_drops_partition_column"])
+
+        results = run_dbt(["run", "--select", "sync_drops_partition_column"], expect_pass=False)
+
+        assert "Cannot find source column for partition field" in results[0].message
+        columns = [(name, dtype) for name, dtype, _ in
+                   get_relation_columns(project.adapter, "sync_drops_partition_column")]
+        assert columns == [("a", "bigint"), ("added_col", "string"), ("id", "int"), ("p", "string")]
+
+
+class TestIncrementalColumnRenamedOnlyByCase:
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            "renamed_by_case_sync.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
+                on_schema_change="sync_all_columns", new_x="cast(2 as bigint)"),
+            "renamed_by_case_append.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
+                on_schema_change="append_new_columns", new_x="2"),
+        }
+
+    @pytest.mark.parametrize("model, x_type", [("renamed_by_case_sync", "bigint"),
+                                               ("renamed_by_case_append", "int")])
+    def test_column_keeps_its_values(self, project, model, x_type):
+        run_dbt(["run", "--select", model])
+        run_dbt(["run", "--select", model])
+
+        columns = [(name, dtype) for name, dtype, _ in get_relation_columns(project.adapter, model)]
+        assert columns == [("id", "int"), ("x", x_type)]
+        relation = relation_from_name(project.adapter, model)
+        assert project.run_sql(f"select id, x from {relation} order by id", fetch="all") == [(1, 1), (2, 2)]

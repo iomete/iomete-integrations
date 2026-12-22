@@ -137,6 +137,7 @@ class Config:
     driver_node_type: str = "driver-small"
     executor_node_type: str = "exec-x-small"
     max_executors: int = 4
+    spark_image: str | None = None
 
     # Wait/timeout tuning.
     active_timeout_seconds: int = 120
@@ -180,6 +181,7 @@ class Config:
             max_executors=int(
                 os.getenv("DBT_IOMETE_MAX_EXECUTORS", str(cls.max_executors))
             ),
+            spark_image=os.getenv("DBT_IOMETE_SPARK_IMAGE") or None,
             active_timeout_seconds=int(
                 os.getenv(
                     "DBT_IOMETE_ACTIVE_TIMEOUT_SECONDS", str(cls.active_timeout_seconds)

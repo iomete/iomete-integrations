@@ -21,7 +21,7 @@ The flow (all against the existing ``DBT_IOMETE_DOMAIN`` domain):
    catalogs;
 7. write the test-user credentials to ``dbt-iomete/.env.test`` (loaded by
    pytest-dotenv) so the suites connect as the provisioned user;
-8. healthcheck ``SELECT 1`` as the user.
+8. healthcheck ``select version()`` as the user (and check it matches DBT_IOMETE_SPARK_IMAGE).
 
 State is written incrementally, so a crash mid-provision still leaves a state
 file teardown can act on. The admin token is never written to disk.
@@ -32,7 +32,7 @@ script is just the command-line entrypoint.
 Usage::
 
     python scripts/ci/provision.py provision    # create resources + write state
-    python scripts/ci/provision.py healthcheck  # start compute if stopped, then SELECT 1
+    python scripts/ci/provision.py healthcheck  # start compute if stopped, then select version()
     python scripts/ci/provision.py all          # provision then healthcheck (default)
 
     # --state-file PATH  (default: dbt-iomete/scripts/ci/.provision-state.json)
@@ -65,7 +65,7 @@ def main(argv: Optional[list] = None) -> int:
         nargs="?",
         default="all",
         choices=["provision", "healthcheck", "all"],
-        help="provision: create resources; healthcheck: start compute if stopped, then SELECT 1 as the test user; all: both (default)",
+        help="provision: create resources; healthcheck: start compute if stopped, then select version() as the test user; all: both (default)",
     )
     parser.add_argument(
         "--state-file",

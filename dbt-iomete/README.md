@@ -147,10 +147,27 @@ To keep the column and write `NULL` to it for new rows, set `append_new_columns`
 Use `sync_all_columns` to drop the column from the table instead, or run the model with
 `--full-refresh` to rebuild the table.
 
-With `ignore`, column names match regardless of case, as they do in Spark by default, so a
-model that renames `id` to `ID` keeps writing to `id`. Incremental models do not support
-`spark.sql.caseSensitive` set to `true`: a column renamed only by case then fails the run,
-and with `delete+insert` only after the delete has run.
+`sync_all_columns` also changes column types. Iceberg allows only some type changes, such as
+`int` to `bigint`, `float` to `double` or a larger `decimal` precision. Any other change, such
+as `int` to `string`, fails the run with Iceberg's error. Types are changed before columns are
+added or dropped, so a refused change leaves the columns as they were. On Spark 4, all type
+changes of a run go in one statement, so they all apply or none do. On Spark 3.5, each type
+change runs on its own, so changes made before the refused one stay. To make a change Iceberg
+refuses, run the model with `--full-refresh`, or cast the column in the model to its current
+type. A project that overrides how column types change must override both
+`alter_column_type`, used for one change, and `alter_column_types`, used for several changes
+on Spark 4.
+
+`sync_all_columns` drops removed columns last. Iceberg refuses to drop a column that the
+table's partitioning, sort order or identifier fields use. That run fails after the type
+changes and new columns are applied, and every re-run fails the same way. Keep the column in
+the model, or first remove it from the table's partitioning, sort order or identifier fields.
+
+With `ignore`, `append_new_columns` and `sync_all_columns`, column names match regardless of
+case, as they do in Spark by default, so a model that renames `id` to `ID` keeps writing to
+`id`. Incremental models do not support `spark.sql.caseSensitive` set to `true`: a column
+renamed only by case then fails the run, and with `delete+insert` only after the delete has
+run.
 
 ### Snapshots
 
