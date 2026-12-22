@@ -103,6 +103,21 @@ arriving is never cut off.
 on, Spark runs a `SELECT` while dbt fetches its results, so a single fetch can take as long
 as the whole query.
 
+### Compute sizing
+
+dbt does not need a large driver. We recommend one with at least **4 GiB** of memory, so the
+default `driver-small` node type is a good place to start. Anything smaller can run out of
+memory partway through a run.
+
+We have tested this with projects of up to 100 models. If yours is larger, or if several dbt
+runs or other users share the same compute cluster, go one size up. Executors depend on how
+much data your models process, and
+[Node Type Sizing](https://iomete.com/resources/user-guide/node-types/node-type-sizing) can
+help you choose them.
+
+If you are on IOMETE 4.1.0 or earlier, also set `spark.driver.memoryOverheadFactor` to `0.4`
+in the compute cluster's Spark config, so the driver has enough memory outside the Java heap.
+
 ### Incremental strategies
 
 IOMETE incremental models use Iceberg tables. Choose a strategy with the

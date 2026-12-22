@@ -1,5 +1,7 @@
 import base64
+import errno
 import multiprocessing
+import os
 import socket
 import threading
 import time
@@ -178,6 +180,22 @@ class TestIometeHttpClient(unittest.TestCase):
             transport.flush()
         self.assertLess(time.monotonic() - start, 2)
 
+    def test_os_timeout_is_not_reported_as_the_configured_timeout(self):
+        port, _ = _http_server(self, 200, b'reply')
+
+        for target in ('HTTPConnection.getresponse', 'HTTPResponse.read'):
+            with self.subTest(target=target):
+                transport = _transport(self, f"http://127.0.0.1:{port}/x")
+                transport.open()
+                transport.write(b'payload')
+                os_timeout = OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+
+                with mock.patch(f'http.client.{target}', side_effect=os_timeout):
+                    with self.assertRaises(TimeoutError) as ctx:
+                        transport.flush()
+                        transport.read(1)
+                self.assertIs(ctx.exception, os_timeout)
+
     def test_non_200_raises_status_reason_and_body_excerpt(self):
         port, _ = _http_server(self, 502, b'<html>\n<b>Bad   Gateway</b>\n</html>' + b'x' * 5000)
         transport = _transport(self, f"http://127.0.0.1:{port}/x")
@@ -336,6 +354,7 @@ class TestOpen(unittest.TestCase):
         message, sleeps = self._open(_silent_server(self), connect_retries=1, request_timeout=1)
         self.assertIn('No response from http://127.0.0.1', message)
         self.assertIn('TimeoutError: No reply within request_timeout', message)
+        self.assertIn('Check that the lakehouse is running and that your network connection is stable.', message)
         self.assertEqual(sleeps, 1)
 
     def test_open_server_closing_mid_reply(self):
@@ -383,7 +402,7 @@ class TestExceptionHandler(unittest.TestCase):
                 self.assertEqual(
                     self._message(exc),
                     f"Lost connection to lakehouse lh while running a query ({detail}). "
-                    "The driver may have restarted or run out of memory.",
+                    "The driver may have restarted or run out of memory, or the network connection may have dropped.",
                 )
 
     def test_result_fetch_errors_report_lost_connection(self):
@@ -403,7 +422,7 @@ class TestExceptionHandler(unittest.TestCase):
                     self.assertEqual(
                         ctx.exception.msg,
                         f"Lost connection to lakehouse lh while running a query ({detail}). "
-                        "The driver may have restarted or run out of memory.",
+                        "The driver may have restarted or run out of memory, or the network connection may have dropped.",
                     )
 
     def test_message_is_never_empty(self):
