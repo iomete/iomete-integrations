@@ -234,7 +234,9 @@ A key in the exact case always wins, and with `false` a seed fails before its ta
 two other keys match the same CSV column.
 
 With `persist_docs` on for columns, a description also follows the setting. dbt skips a
-description whose column the table does not have, and warns you about it.
+description whose column the table does not have, and warns you about it. It checks the top-level
+column only, so a description of a field that a struct does not have still fails the run after the
+data is written.
 
 `merge_update_columns` and `merge_exclude_columns` ignore case with both values. With `true`,
 Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails. The same
@@ -311,5 +313,12 @@ listed there, or the run fails.
 A new column in a `check` snapshot that compares it gives every row a new version. If the
 snapshot also sets `updated_at` and those values have not changed since the last run, the new
 versions get the same ID as the old ones and the run can fail.
+
+#### Change `hard_deletes` on an existing snapshot
+
+If you switch `hard_deletes` from `new_record` to another value, keep a custom `dbt_is_deleted`
+name in `snapshot_meta_column_names`. Without it, dbt-iomete cannot find the column and writes
+`NULL` to it for new rows. If you later return to `new_record`, dbt does not record deletions of
+those rows.
 
 For more information, consult [the docs](https://iomete.com/docs/guides/dbt/getting-started-with-iomete-dbt).
