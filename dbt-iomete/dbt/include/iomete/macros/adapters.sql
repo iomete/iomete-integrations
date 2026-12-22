@@ -227,11 +227,9 @@
   {% set existing_columns = [] %}
   {% set missing_columns = [] %}
   {% for column_name in column_dict %}
-    {% set is_quoted = column_dict[column_name]['quote'] %}
     {#-- without `quote`, the name is Spark SQL: it may have its own backticks or point at a struct field --#}
-    {% set name = column_name if is_quoted else column_name | replace('`', '') %}
-    {% if adapter.match_column(name, table_columns)
-          or (not is_quoted and adapter.match_column(name.split('.')[0], table_columns)) %}
+    {% set name = column_name if column_dict[column_name]['quote'] else adapter.get_top_level_column(column_name) %}
+    {% if adapter.match_column(name, table_columns) %}
       {% do existing_columns.append(column_name) %}
     {% else %}
       {% do missing_columns.append(column_name) %}

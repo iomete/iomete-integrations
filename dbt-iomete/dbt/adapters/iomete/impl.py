@@ -239,28 +239,38 @@ class SparkAdapter(SQLAdapter):
 
         return case_only_match
 
+    @available
+    def get_top_level_column(self, sql_name: str) -> str:
+        """Return the column that a name in Spark SQL refers to, for example a`b for `a``b`.field."""
+        match = re.match(r"`((?:[^`]|``)+)`|([^.`]+)", sql_name)
+        if match is None:
+            return sql_name
+
+        return match.group(2) or match.group(1).replace("``", "`")
+
     def pre_model_hook(self, config: Mapping[str, Any]) -> None:
         node = getattr(config, "model", None)
         is_seed = getattr(node, "resource_type", None) == "seed"
 
         # `dbt clone` calls this hook too, but never loads the CSV
         if is_seed and node.config.column_types and self.config.args.which != "clone":
-            node.config.column_types = self._match_seed_column_types(node)
+            # dbt-core looks up only the CSV's own spelling when it loads the values
+            header = self._read_seed_header(node) or set()
+            node.config.column_types = self.match_column_types(node.config.column_types, header)
 
-    def _match_seed_column_types(self, seed: Any) -> Dict[str, Any]:
-        """Rename the `column_types` keys to the CSV's spelling, which is the only one dbt-core looks up."""
-        column_types = seed.config.column_types
-        header = self._read_seed_header(seed) or set()
+    @available.parse(lambda *a, **k: {})
+    def match_column_types(self, column_types: Dict[str, Any], csv_columns: Iterable[str]) -> Dict[str, Any]:
+        """Return `column_types` with each key in the spelling of the CSV column it matches."""
         keys: Dict[str, str] = {}
 
         for key in column_types:
-            column = self.match_column(key, header) or key
+            column = self.match_column(key, csv_columns) or key
             if column != key and column in column_types:
                 column = key
 
             if column in keys:
                 raise DbtRuntimeError(
-                    f"Seed '{seed.name}' has two column_types keys for the CSV column '{column}': "
+                    f"The seed has two column_types keys for the CSV column '{column}': "
                     f"'{keys[column]}' and '{key}'. Keep only one of them."
                 )
             keys[column] = key

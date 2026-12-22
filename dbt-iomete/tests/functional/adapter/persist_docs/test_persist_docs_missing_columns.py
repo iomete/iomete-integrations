@@ -4,7 +4,7 @@ from dbt.tests.util import relation_from_name, run_dbt, run_dbt_and_capture
 
 _MODEL = """
 {{ config(materialized='incremental', incremental_strategy='append', persist_docs={'columns': true}) }}
-select 1 as id, 2 as amount, named_struct('city', 'x') as address, 3 as `line total`
+select 1 as id, 2 as amount, named_struct('city', 'x') as address, 3 as `line total`, 4 as `a``b`
 """
 
 _PROPERTIES = """
@@ -15,6 +15,7 @@ models:
       - {name: AMOUNT, description: amount description}
       - {name: address.city, description: city description}
       - {name: "`line total`", description: total description}
+      - {name: "`a``b`", description: backtick description}
       - {name: not_there, description: missing description}
 """
 
@@ -43,6 +44,7 @@ class BaseDescribedColumns:
         comments = {row[0].strip(): row[2] for row in project.run_sql(f"describe {relation}", fetch="all")}
         assert comments["id"] == "id description"
         assert comments["line total"] == "total description"
+        assert comments["a`b"] == "backtick description"
         assert (comments["amount"] == "amount description") == (self.case_sensitive == "false")
 
 

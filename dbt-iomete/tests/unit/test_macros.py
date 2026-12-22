@@ -714,6 +714,119 @@ class TestAlterColumnsQuoting(unittest.TestCase):
         self.assertEqual(self.statements, ['alter table my_table alter column `order` type bigint;'])
 
 
+class _FakeAdapter:
+    """Stands in for the adapter, with the real column matching."""
+
+    def __init__(self):
+        self.events = []
+
+    def __getattr__(self, name):
+        from dbt.adapters.iomete import SparkAdapter
+
+        return getattr(SparkAdapter, name).__get__(self)
+
+    def spark_case_sensitive(self):
+        return False
+
+    def drop_relation(self, relation):
+        self.events.append('drop')
+
+    def convert_type(self, agate_table, index):
+        return 'bigint'
+
+    def quote_seed_column(self, name, quote_config):
+        return name
+
+    def add_query(self, sql, **kwargs):
+        pass
+
+
+class TestSeedColumnTypes(unittest.TestCase):
+    """The seed macros use the column_types of the model they are given."""
+
+    def setUp(self):
+        def _return(value):
+            raise _MacroReturn(value)
+
+        self.adapter = _FakeAdapter()
+        empty_clause = lambda *args, **kwargs: ''
+        self.macros = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                                  extensions=['jinja2.ext.do', ]).get_template(
+            'materializations/seed.sql', globals={
+                'adapter': self.adapter,
+                'config': SimpleNamespace(get=lambda key, default=None: {'column_types': {'amount': 'string'}}.get(key)),
+                'this': SimpleNamespace(render=lambda: 'my_seed'),
+                'get_batch_size': lambda: 100,
+                'get_binding_char': lambda: '%s',
+                'create_csv_table': lambda model, agate_table: self.adapter.events.append('create'),
+                'statement': lambda name, caller: '',
+                'return': _return,
+                **dict.fromkeys(['file_format_clause', 'partition_cols', 'clustered_cols', 'location_clause',
+                                 'comment_clause', 'tblproperties_clause'], empty_clause),
+            }).module
+        self.table = SimpleNamespace(column_names=('id', 'amount'), rows=[(1, 5)])
+
+    @staticmethod
+    def _model(column_types):
+        return {'name': 'my_seed', 'config': {'column_types': column_types}}
+
+    def _render(self, macro, column_types):
+        with self.assertRaises(_MacroReturn) as raised:
+            macro(self._model(column_types), self.table)
+        return _squash(raised.exception.value)
+
+    def test_types_of_the_given_model_apply(self):
+        for key in ['amount', 'Amount']:
+            with self.subTest(key=key):
+                column_types = {key: 'decimal(10,2)'}
+
+                self.assertIn('id bigint,amount decimal(10,2)',
+                              self._render(self.macros.iomete__create_csv_table, column_types))
+                self.assertIn('cast(%s as bigint),cast(%s as decimal(10,2))',
+                              self._render(self.macros.iomete__load_csv_rows, column_types))
+
+    def test_two_keys_for_one_column_fail_before_the_table_is_dropped(self):
+        from dbt_common.exceptions import DbtRuntimeError
+
+        with self.assertRaisesRegex(DbtRuntimeError, "two column_types keys for the CSV column 'amount'"):
+            self.macros.iomete__reset_csv_table(
+                self._model({'Amount': 'string', 'AMOUNT': 'int'}), True, 'my_seed', self.table)
+
+        self.assertEqual(self.adapter.events, [])
+
+
+class TestExistingDocColumns(unittest.TestCase):
+    """Which descriptions are saved, by the name in the YAML."""
+
+    def _existing(self, names, table_columns):
+        def _return(value):
+            raise _MacroReturn(value)
+
+        self.warnings = []
+        adapter = _FakeAdapter()
+        adapter.get_columns_in_relation = lambda relation: [SimpleNamespace(name=name) for name in table_columns]
+        macros = Environment(loader=FileSystemLoader('dbt/include/iomete/macros'),
+                             extensions=['jinja2.ext.do', ]).get_template('adapters.sql', globals={
+                                 'adapter': adapter,
+                                 'exceptions': SimpleNamespace(warn=self.warnings.append),
+                                 'return': _return,
+                             }).module
+        with self.assertRaises(_MacroReturn) as raised:
+            macros.iomete_get_existing_doc_columns('my_table', names)
+        return raised.exception.value
+
+    def test_unquoted_names_are_read_as_spark_sql(self):
+        table_columns = ['a`b', 'line total', 'dotted.name', 'address']
+        names = ['`a``b`', '`a``b`.field', '`line total`', '`dotted.name`', 'address.city', 'ADDRESS.`zip.code`']
+
+        self.assertEqual(self._existing({name: {} for name in names}, table_columns), names)
+        self.assertEqual(self.warnings, [])
+
+    def test_quoted_names_are_read_as_they_are(self):
+        self.assertEqual(self._existing({'a.b': {'quote': True}, '`a.b`': {'quote': True}}, ['a.b']), ['a.b'])
+        self.assertIn('not present in the database: `a.b`', self.warnings[0])
+
+
 class TestSnapshotMergeMacro(unittest.TestCase):
     """dbt 1.9+ snapshot configs: snapshot_meta_column_names and dbt_valid_to_current."""
 
