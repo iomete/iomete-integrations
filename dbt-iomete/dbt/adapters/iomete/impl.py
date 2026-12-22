@@ -94,6 +94,7 @@ class SparkAdapter(SQLAdapter):
     AdapterSpecificConfigs = SparkConfig
 
     _spark_major_version: Optional[int] = None
+    _spark_case_sensitive: Optional[bool] = None
 
     @classmethod
     def date_function(cls) -> str:
@@ -207,6 +208,35 @@ class SparkAdapter(SQLAdapter):
             self._spark_major_version = int(match.group(1))
 
         return self._spark_major_version
+
+    def spark_case_sensitive(self) -> bool:
+        if self._spark_case_sensitive is None:
+            try:
+                _, table = self.execute("set spark.sql.caseSensitive", fetch=True)
+            except Exception as e:
+                raise DbtRuntimeError(f"Could not read `spark.sql.caseSensitive` from the Spark session: {e}") from e
+
+            row = [str(value) for value in table.rows[0]] if table.rows else []
+            value = row[1].lower() if len(row) == 2 else None
+
+            if value not in ("true", "false"):
+                raise DbtRuntimeError(f"Could not parse the value of `spark.sql.caseSensitive`: {row!r}")
+
+            self._spark_case_sensitive = value == "true"
+
+        return self._spark_case_sensitive
+
+    @available.parse_none
+    def match_column(self, name: str, column_names: Iterable[str]) -> Optional[str]:
+        """Return the name in `column_names` that is the same column as `name` for Spark, if there is one."""
+        if name in column_names:
+            return name
+
+        case_only_match = next((column for column in column_names if column.lower() == name.lower()), None)
+        if case_only_match is None or self.spark_case_sensitive():
+            return None
+
+        return case_only_match
 
     def get_relation(
             self, database: str, schema: str, identifier: str

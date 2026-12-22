@@ -205,11 +205,57 @@ table's partitioning, sort order or identifier fields use. That run fails after 
 changes and new columns are applied, and every re-run fails the same way. Keep the column in
 the model, or first remove it from the table's partitioning, sort order or identifier fields.
 
-With `ignore`, `append_new_columns` and `sync_all_columns`, column names match regardless of
-case, as they do in Spark by default, so a model that renames `id` to `ID` keeps writing to
-`id`. Incremental models do not support `spark.sql.caseSensitive` set to `true`: a column
-renamed only by case then fails the run, and with `delete+insert` only after the delete has
-run.
+By default, a column renamed only by case, for example from `id` to `ID`, is still the same
+column, so none of this applies to it. See
+[Column names that differ only by case](#column-names-that-differ-only-by-case).
+
+### Column names that differ only by case
+
+Whether `amount` and `AMOUNT` are the same column depends on the Spark session setting
+`spark.sql.caseSensitive`, and dbt-iomete follows it. With `false`, the Spark default, dbt-iomete
+ignores case when it matches a model's columns to its table. With `true`, it uses dbt's exact
+comparison, so a column renamed only by case is a removed column and a new one. To change the
+setting, add it to `server_side_parameters` in your profile.
+
+For example, this is what happens when the table has `amount` and the model now returns
+`AMOUNT`:
+
+| | `false` (default) | `true` |
+| --- | --- | --- |
+| `on_schema_change: ignore` | Values go into `amount`. | The run fails before any data changes and names `amount` as missing. |
+| `on_schema_change: append_new_columns` | Values go into `amount`. | `AMOUNT` is added. `amount` stays, and new rows get `NULL` in it. |
+| `on_schema_change: sync_all_columns` | Values go into `amount`. Its type still changes when the model changes it. | `AMOUNT` is added. `amount` is dropped with its values. |
+| `on_schema_change: fail` | Values go into `amount`. The run fails only if the type also changed. | The run fails. |
+
+`merge_update_columns` and `merge_exclude_columns` ignore case with both values. With `true`,
+Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails.
+
+#### Change the setting on an existing project
+
+Before you change `false` to `true`, make every model return its columns in the same case as its
+table. Names that worked together until now become two columns on the next run, and dbt does not
+warn you:
+
+- `sync_all_columns` drops the old column and its history.
+- If the column is the `unique_key`, existing rows no longer match, and the run can add
+  duplicate rows.
+- If the column is a partition column, new rows can go to a different partition.
+
+Before you change `true` back to `false`, look for tables that have both spellings of a name. In
+a table with both `x` and `X`, Spark rejects either name as ambiguous once the setting is
+`false`.
+
+#### Limits
+
+- dbt-iomete reads the setting when it first needs it and keeps that value until the dbt command
+  ends. If a hook changes the setting during the run, dbt-iomete does not notice.
+- A field renamed only by case inside a struct counts as a type change with both values.
+- dbt unit tests always ignore case. With `true`, a unit test can pass for a name that Spark
+  rejects when the model runs.
+- dbt packages compare column names in their own code, which may not follow the setting.
+- Case is not always ignored for non-ASCII letters, such as the Turkish `İ`.
+- The setting covers column names only. Table, view and schema names follow the settings of the
+  catalog.
 
 ### Snapshots
 

@@ -291,10 +291,18 @@ class TestIncrementalColumnRenamedOnlyByCase:
                 on_schema_change="sync_all_columns", new_x="cast(2 as bigint)"),
             "renamed_by_case_append.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
                 on_schema_change="append_new_columns", new_x="2"),
+            "renamed_by_case_ignore.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
+                on_schema_change="ignore", new_x="2"),
+            "renamed_by_case_fail.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
+                on_schema_change="fail", new_x="2"),
+            "renamed_by_case_fail_type.sql": _MODELS__INCREMENTAL_RENAMED_BY_CASE.format(
+                on_schema_change="fail", new_x="cast(2 as bigint)"),
         }
 
     @pytest.mark.parametrize("model, x_type", [("renamed_by_case_sync", "bigint"),
-                                               ("renamed_by_case_append", "int")])
+                                               ("renamed_by_case_append", "int"),
+                                               ("renamed_by_case_ignore", "int"),
+                                               ("renamed_by_case_fail", "int")])
     def test_column_keeps_its_values(self, project, model, x_type):
         run_dbt(["run", "--select", model])
         run_dbt(["run", "--select", model])
@@ -303,3 +311,11 @@ class TestIncrementalColumnRenamedOnlyByCase:
         assert columns == [("id", "int"), ("x", x_type)]
         relation = relation_from_name(project.adapter, model)
         assert project.run_sql(f"select id, x from {relation} order by id", fetch="all") == [(1, 1), (2, 2)]
+
+    def test_fail_reports_a_type_change_of_the_renamed_column(self, project):
+        run_dbt(["run", "--select", "renamed_by_case_fail_type"])
+        results = run_dbt(["run", "--select", "renamed_by_case_fail_type"], expect_pass=False)
+
+        assert "Source columns not in target: []" in results[0].message
+        assert "Target columns not in source: []" in results[0].message
+        assert "New column types: [{'column_name': 'x', 'new_type': 'bigint'}]" in results[0].message

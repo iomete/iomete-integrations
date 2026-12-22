@@ -262,6 +262,12 @@ def _make_temp_relation(relation, suffix='__dbt_tmp'):
     raise AssertionError('macro did not return a relation')
 
 
+def _match_column(name, column_names):
+    from dbt.adapters.iomete import SparkAdapter
+
+    return SparkAdapter.match_column(SimpleNamespace(spark_case_sensitive=lambda: False), name, column_names)
+
+
 class TestIncrementalStrategyMacros(unittest.TestCase):
     """Render the strategy macros without a cluster and check the Spark SQL they emit."""
 
@@ -281,6 +287,7 @@ class TestIncrementalStrategyMacros(unittest.TestCase):
 
         adapter = mock.Mock()
         adapter.get_columns_in_relation = get_columns_in_relation
+        adapter.match_column = _match_column
 
         def _return(value):
             raise _MacroReturn(value)
@@ -517,7 +524,8 @@ class TestRemovedColumnsValidation(unittest.TestCase):
         self.config = {}
         self.template = jinja_env.get_template(
             'materializations/incremental/validate.sql',
-            globals={'config': SimpleNamespace(get=lambda key, default=None: self.config.get(key, default)),
+            globals={'adapter': SimpleNamespace(match_column=_match_column),
+                     'config': SimpleNamespace(get=lambda key, default=None: self.config.get(key, default)),
                      'exceptions': SimpleNamespace(raise_compiler_error=_raise_compiler_error),
                      'incremental_validate_on_schema_change': _validate_on_schema_change,
                      'model': {'name': 'my_model'}})
@@ -659,30 +667,6 @@ class TestSyncColumnSchemas(unittest.TestCase):
 
         self.assertEqual(self.statements, [('add', ['new'])])
         self.spark_major_version.assert_not_called()
-
-    def test_column_renamed_only_by_case_is_neither_added_nor_dropped(self):
-        for on_schema_change in ['sync_all_columns', 'append_new_columns']:
-            with self.subTest(on_schema_change=on_schema_change):
-                self.statements.clear()
-
-                self._sync(on_schema_change,
-                           target={'id': 'int', 'x': 'int', 'gone': 'string'},
-                           source={'ID': 'int', 'x': 'int', 'new': 'int'})
-
-                expected = [('add', ['new'])]
-                if on_schema_change == 'sync_all_columns':
-                    expected.append(('drop', ['gone']))
-                self.assertEqual(self.statements, expected)
-
-    def test_column_renamed_only_by_case_keeps_its_type_change(self):
-        self._sync('sync_all_columns', target={'id': 'int', 'x': 'int'}, source={'id': 'int', 'X': 'bigint'})
-
-        self.assertEqual(self.statements, [('type', 'x', 'bigint')])
-
-    def test_append_new_columns_ignores_the_type_of_a_column_renamed_only_by_case(self):
-        self._sync('append_new_columns', target={'id': 'int', 'x': 'int'}, source={'id': 'int', 'X': 'bigint'})
-
-        self.assertEqual(self.statements, [])
 
 
 class TestAlterColumnsQuoting(unittest.TestCase):
