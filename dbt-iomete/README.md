@@ -233,6 +233,9 @@ the type applies with `false`. With `true`, dbt warns that it ignores the key an
 A key in the exact case always wins, and with `false` a seed fails before its table is dropped if
 two other keys match the same CSV column.
 
+With `persist_docs` on for columns, a description also follows the setting. dbt skips a
+description whose column the table does not have, and warns you about it.
+
 `merge_update_columns` and `merge_exclude_columns` ignore case with both values. With `true`,
 Spark still rejects a `merge_update_columns` name in the wrong case, so the run fails. The same
 goes for a snapshot's `check_cols`: with `true`, write each name in the case the snapshot query
