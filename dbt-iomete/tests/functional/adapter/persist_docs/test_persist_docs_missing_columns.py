@@ -1,4 +1,3 @@
-"""Column descriptions whose column the table does not have."""
 import pytest
 from dbt.tests.util import relation_from_name, run_dbt, run_dbt_and_capture
 

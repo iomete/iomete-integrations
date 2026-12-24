@@ -1,4 +1,3 @@
-"""Snapshots whose model changes the case of a column name, or stops returning a column."""
 import pytest
 from dbt.tests.util import get_relation_columns, relation_from_name, run_dbt
 
@@ -159,7 +158,6 @@ union all select 2 as id, 250 as amount
 
 
 class TestSnapshotHardDeletesSwitched:
-    """hard_deletes goes from new_record to another value and back."""
 
     @pytest.fixture(scope="class")
     def snapshots(self):

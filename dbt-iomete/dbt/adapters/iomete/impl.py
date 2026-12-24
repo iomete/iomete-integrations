@@ -192,15 +192,18 @@ class SparkAdapter(SQLAdapter):
                 return data_type.strip().lower() if data_type else None
         return None
 
+    def _read_from_session(self, name: str, sql: str) -> Optional[str]:
+        try:
+            _, table = self.execute(sql, fetch=True)
+        except Exception as e:
+            raise DbtRuntimeError(f"Could not read {name} with `{sql}`: {e}") from e
+
+        return str(table.rows[0][-1]) if table.rows else None
+
     @available.parse(lambda *a, **k: 0)
     def spark_major_version(self) -> int:
         if self._spark_major_version is None:
-            try:
-                _, table = self.execute("select version()", fetch=True)
-            except Exception as e:
-                raise DbtRuntimeError(f"Could not read the Spark version with `select version()`: {e}") from e
-
-            version = str(table.rows[0][0]) if table.rows else None
+            version = self._read_from_session("the Spark version", "select version()")
             match = re.match(r"(\d+)\.", version or "")
 
             if not match:
@@ -212,24 +215,20 @@ class SparkAdapter(SQLAdapter):
 
     def spark_case_sensitive(self) -> bool:
         if self._spark_case_sensitive is None:
-            try:
-                _, table = self.execute("set spark.sql.caseSensitive", fetch=True)
-            except Exception as e:
-                raise DbtRuntimeError(f"Could not read `spark.sql.caseSensitive` from the Spark session: {e}") from e
+            value = self._read_from_session(
+                "`spark.sql.caseSensitive`", "set spark.sql.caseSensitive"
+            )
 
-            row = [str(value) for value in table.rows[0]] if table.rows else []
-            value = row[1].lower() if len(row) == 2 else None
+            if value is None or value.lower() not in ("true", "false"):
+                raise DbtRuntimeError(f"Could not parse the value of `spark.sql.caseSensitive`: {value!r}")
 
-            if value not in ("true", "false"):
-                raise DbtRuntimeError(f"Could not parse the value of `spark.sql.caseSensitive`: {row!r}")
-
-            self._spark_case_sensitive = value == "true"
+            self._spark_case_sensitive = value.lower() == "true"
 
         return self._spark_case_sensitive
 
     @available.parse_none
     def match_column(self, name: str, column_names: Iterable[str]) -> Optional[str]:
-        """Return the name in `column_names` that is the same column as `name` for Spark, if there is one."""
+        """Match `name` to one of `column_names`, following `spark.sql.caseSensitive`."""
         if name in column_names:
             return name
 
@@ -237,6 +236,7 @@ class SparkAdapter(SQLAdapter):
             (column for column in column_names if column.lower() == name.lower()), None
         )
 
+        # Checked last, so that dbt queries the setting only when names differ by case
         if case_only_match is None or self.spark_case_sensitive():
             return None
 
@@ -266,7 +266,6 @@ class SparkAdapter(SQLAdapter):
     def match_column_types(
         self, column_types: Dict[str, Any], csv_columns: Iterable[str]
     ) -> Dict[str, Any]:
-        """Return `column_types` with each key in the spelling of the CSV column it matches."""
         keys: Dict[str, str] = {}
 
         for key in column_types:
@@ -287,7 +286,7 @@ class SparkAdapter(SQLAdapter):
     def _read_seed_header(self, seed: Any) -> Optional[Set[str]]:
         from dbt.context.providers import ProviderContext
 
-        # The same lookup as ProviderContext.load_agate_table, which reads the CSV after this hook
+        # Must find the same file as ProviderContext.load_agate_table
         package_path = (
             os.path.join(self.config.packages_install_path, seed.package_name)
             if seed.package_name != self.config.project_name
@@ -330,7 +329,7 @@ class SparkAdapter(SQLAdapter):
     def assert_valid_snapshot_target_given_strategy(
             self, relation: Relation, column_names: Dict[str, str], strategy: Dict[str, Any]
     ) -> None:
-        # The base check looks up this name, as configured, among the table's lowercased names.
+        # The base class lowercases the table's names, but not this configured one
         column_names = {key: name.lower() if key == "dbt_is_deleted" else name for key, name in column_names.items()}
 
         super().assert_valid_snapshot_target_given_strategy(relation, column_names, strategy)

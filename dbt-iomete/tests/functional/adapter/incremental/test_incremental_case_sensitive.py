@@ -1,4 +1,3 @@
-"""A column renamed only by case is a new column when spark.sql.caseSensitive is true."""
 import pytest
 from dbt.tests.util import get_relation_columns, relation_from_name, run_dbt
 

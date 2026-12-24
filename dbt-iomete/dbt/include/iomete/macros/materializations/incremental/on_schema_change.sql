@@ -3,7 +3,7 @@
   {%- set target_columns = adapter.get_columns_in_relation(target_relation) -%}
   {%- set target_names = target_columns | map(attribute='name') | list -%}
 
-  {#-- the target's spelling of a matching name lets dbt's exact comparisons pair the two columns --#}
+  {#-- dbt's diff macros compare names exactly, so a matching column needs the target's spelling --#}
   {%- set source_columns = [] -%}
   {%- for column in adapter.get_columns_in_relation(source_relation) -%}
     {%- do source_columns.append(api.Column(adapter.match_column(column.name, target_names) or column.name, column.dtype)) -%}

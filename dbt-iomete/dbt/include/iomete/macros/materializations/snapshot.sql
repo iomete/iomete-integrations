@@ -44,7 +44,7 @@
             {%- if adapter.match_column(col, insert_cols) %}
             DBT_INTERNAL_SOURCE.{{ col }}
             {%- elif col == is_deleted_col %}
-            {#-- with NULL, a later run with hard_deletes: new_record would miss the row's deletion --#}
+            {#-- with NULL, dbt would miss this row's deletion if hard_deletes goes back to new_record --#}
             'False'
             {%- else %}
             NULL
@@ -55,7 +55,7 @@
 {% endmacro %}
 
 
-{#-- dbt picks the source of each deletion-record value by the exact column name --#}
+{#-- dbt copies a value into a deletion record only when the column names match exactly --#}
 {% macro iomete_use_target_column_names(sql, target_relation) %}
     {%- set target_names = adapter.get_columns_in_relation(target_relation) | map(attribute='name') | list -%}
     {%- set select_columns = [] -%}

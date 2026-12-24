@@ -227,7 +227,7 @@
   {% set existing_columns = [] %}
   {% set missing_columns = [] %}
   {% for column_name in column_dict %}
-    {#-- without `quote`, the name is Spark SQL: it may have its own backticks or point at a struct field --#}
+    {#-- without `quote`, users write Spark SQL here, such as `line total` in backticks or address.city --#}
     {% set name = column_name if column_dict[column_name]['quote'] else adapter.get_top_level_column(column_name) %}
     {% if adapter.match_column(name, table_columns) %}
       {% do existing_columns.append(column_name) %}

@@ -59,7 +59,7 @@
   {%- set update_columns = [] -%}
   {%- set lower_source_columns = source_columns | map('lower') | list -%}
   {%- for column_name in all_update_columns -%}
-    {#-- a merge_update_columns name in another case must reach Spark, which rejects it when names are case-sensitive --#}
+    {#-- keep a merge_update_columns name in the wrong case, so that Spark fails the run instead of dbt skipping the column --#}
     {% if column_name | lower in lower_source_columns and (merge_update_columns or adapter.match_column(column_name, source_columns)) %}
       {% do update_columns.append(column_name) %}
     {% endif %}

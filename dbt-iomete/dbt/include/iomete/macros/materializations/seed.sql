@@ -4,7 +4,7 @@
 
 
 {% macro iomete__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
-    {#-- fails on conflicting keys before the drop, as create_csv_table would only after it --#}
+    {#-- fail on conflicting keys before the table is dropped --#}
     {% do adapter.match_column_types(model['config'].get('column_types', {}), agate_table.column_names) %}
 
     {% if old_relation %}

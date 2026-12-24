@@ -93,7 +93,7 @@ class TestSparkAdapter(unittest.TestCase):
                          (['id', 'AMOUNT', None], 0))
 
     def test_match_column_reads_the_case_setting_once(self):
-        for value, matches in [('false', ['id', 'amount']), ('true', [None, None])]:
+        for value, matches in [('false', ['id', 'amount']), ('true', [None, None]), ('TRUE', [None, None])]:
             with self.subTest(value=value):
                 table = agate.Table([['spark.sql.caseSensitive', value]], ['key', 'value'],
                                     [agate.Text(), agate.Text()])

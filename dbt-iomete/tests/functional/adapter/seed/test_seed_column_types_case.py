@@ -1,4 +1,3 @@
-"""Seeds whose column_types keys differ from the CSV header only by case."""
 import pytest
 from dbt.tests.util import get_relation_columns, relation_from_name, run_dbt, write_file
 
