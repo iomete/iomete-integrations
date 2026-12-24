@@ -117,9 +117,8 @@ TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPExc
 # At connect time a plain OSError (e.g. DNS) usually means a wrong host, so only queries treat it as a lost connection.
 QUERY_TRANSPORT_ERRORS = TRANSPORT_ERRORS + (OSError,)
 
-# Below the shortest default idle timeout of common cloud load balancers (30 seconds).
+# A proxy or load balancer in front of the lakehouse can drop a connection after 30 idle seconds.
 IDLE_LIMIT_SECONDS = 25
-# Larger replies are parsed while they arrive, to keep memory use low.
 MAX_BUFFERED_REPLY_BYTES = 1024 * 1024
 # TBinaryProtocol writes these bytes in one call at the start of every request.
 REQUEST_START = struct.pack('!i', TBinaryProtocol.VERSION_1 | TMessageType.CALL)
@@ -171,14 +170,14 @@ class IometeHttpClient(THttpClient):
             return False
 
         sock = self._THttpClient__http.sock
-        # time.monotonic() stops while a Mac sleeps.
+        # Not time.monotonic(): it can leave out the time a machine was asleep.
         idle = time.time() - self._idle_since
 
         return sock is not None and 0 <= idle <= IDLE_LIMIT_SECONDS and not wait_for_read(sock, timeout=0)
 
     def write(self, buf):
         if buf == REQUEST_START and self._THttpClient__wbuf.tell():
-            # Ctrl+C stopped the previous request before it was sent; it must not go out with this one.
+            # An interrupted request is still in the buffer and must not be sent with this one.
             self._THttpClient__wbuf = BytesIO()
             self._idle_since = None
 
@@ -219,7 +218,7 @@ class IometeHttpClient(THttpClient):
         if data:
             return data
 
-        # The parser needs more than was buffered: the reply is large or was cut short.
+        # Only a large or incomplete reply gets here, and the rest of it may still be unread.
         self._idle_since = None
         try:
             return super().read(sz)
