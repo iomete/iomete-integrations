@@ -233,7 +233,10 @@ class SparkAdapter(SQLAdapter):
         if name in column_names:
             return name
 
-        case_only_match = next((column for column in column_names if column.lower() == name.lower()), None)
+        case_only_match = next(
+            (column for column in column_names if column.lower() == name.lower()), None
+        )
+
         if case_only_match is None or self.spark_case_sensitive():
             return None
 
@@ -243,6 +246,7 @@ class SparkAdapter(SQLAdapter):
     def get_top_level_column(self, sql_name: str) -> str:
         """Return the column that a name in Spark SQL refers to, for example a`b for `a``b`.field."""
         match = re.match(r"`((?:[^`]|``)+)`|([^.`]+)", sql_name)
+
         if match is None:
             return sql_name
 
@@ -259,12 +263,15 @@ class SparkAdapter(SQLAdapter):
             node.config.column_types = self.match_column_types(node.config.column_types, header)
 
     @available.parse(lambda *a, **k: {})
-    def match_column_types(self, column_types: Dict[str, Any], csv_columns: Iterable[str]) -> Dict[str, Any]:
+    def match_column_types(
+        self, column_types: Dict[str, Any], csv_columns: Iterable[str]
+    ) -> Dict[str, Any]:
         """Return `column_types` with each key in the spelling of the CSV column it matches."""
         keys: Dict[str, str] = {}
 
         for key in column_types:
             column = self.match_column(key, csv_columns) or key
+
             if column != key and column in column_types:
                 column = key
 
@@ -286,7 +293,10 @@ class SparkAdapter(SQLAdapter):
             if seed.package_name != self.config.project_name
             else "."
         )
-        path = os.path.join(self.config.project_root, package_path, seed.original_file_path)
+        path = os.path.join(
+            self.config.project_root, package_path, seed.original_file_path
+        )
+
         if not os.path.exists(path):
             path = os.path.join(seed.root_path, seed.original_file_path)
 
