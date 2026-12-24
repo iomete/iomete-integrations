@@ -13,15 +13,19 @@ from TCLIService import TCLIService, ttypes
 from TCLIService.ttypes import TOperationState as ThriftState
 from pyhive import hive
 from thrift.protocol.TBinaryProtocol import TBinaryProtocol
+from thrift.Thrift import TMessageType
 from thrift.transport.THttpClient import THttpClient
+from urllib3.util import wait_for_read
 
 from datetime import datetime
 
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any, Dict, Optional, Tuple
 
 import http.client
 import ssl
+import struct
 import time
 
 logger = AdapterLogger("Spark")
@@ -113,6 +117,13 @@ TRANSPORT_ERRORS = (EOFError, TimeoutError, ConnectionError, http.client.HTTPExc
 # At connect time a plain OSError (e.g. DNS) usually means a wrong host, so only queries treat it as a lost connection.
 QUERY_TRANSPORT_ERRORS = TRANSPORT_ERRORS + (OSError,)
 
+# Below the shortest default idle timeout of common cloud load balancers (30 seconds).
+IDLE_LIMIT_SECONDS = 25
+# Larger replies are parsed while they arrive, to keep memory use low.
+MAX_BUFFERED_REPLY_BYTES = 1024 * 1024
+# TBinaryProtocol writes these bytes in one call at the start of every request.
+REQUEST_START = struct.pack('!i', TBinaryProtocol.VERSION_1 | TMessageType.CALL)
+
 
 class IometeHttpClient(THttpClient):
     def __init__(self, url, user, token, request_timeout, fetch_timeout):
@@ -127,6 +138,9 @@ class IometeHttpClient(THttpClient):
         self._timeouts = {'request_timeout': request_timeout, 'fetch_timeout': fetch_timeout}
         self.use_timeout('request_timeout')
         self.got_ok_reply = False
+        self._reply = BytesIO()
+        self._reusing = False
+        self._idle_since = None
 
     def clone(self):
         return IometeHttpClient(*self._args)
@@ -142,11 +156,47 @@ class IometeHttpClient(THttpClient):
 
         raise ReplyTimeoutError(self._timeout_name, self._timeouts[self._timeout_name]) from exc
 
+    # THttpClient.flush() closes and reopens the connection before every request.
+    def open(self):
+        if not self._reusing:
+            super().open()
+
+    def close(self):
+        if not self._reusing:
+            self._idle_since = None
+            super().close()
+
+    def _can_reuse_connection(self):
+        if self._idle_since is None or self._reply.read(1):
+            return False
+
+        sock = self._THttpClient__http.sock
+        # time.monotonic() stops while a Mac sleeps.
+        idle = time.time() - self._idle_since
+
+        return sock is not None and 0 <= idle <= IDLE_LIMIT_SECONDS and not wait_for_read(sock, timeout=0)
+
+    def write(self, buf):
+        if buf == REQUEST_START and self._THttpClient__wbuf.tell():
+            # Ctrl+C stopped the previous request before it was sent; it must not go out with this one.
+            self._THttpClient__wbuf = BytesIO()
+            self._idle_since = None
+
+        super().write(buf)
+
     def flush(self):
         try:
+            self._reusing = self._can_reuse_connection()
+            self._idle_since = None
+            self._reply = BytesIO()
+            if self._reusing:
+                self._THttpClient__http.sock.settimeout(self._timeouts[self._timeout_name])
             super().flush()
         except TimeoutError as e:
             self._raise_timeout(e)
+        finally:
+            self._reusing = False
+
         if self.code != 200:
             try:
                 body = self.read(1024).decode(errors='replace')
@@ -155,7 +205,22 @@ class IometeHttpClient(THttpClient):
             raise HttpStatusError(self.code, self.message, ' '.join(body.split()))
         self.got_ok_reply = True
 
+        response = self._THttpClient__http_response
+        if (response.length or 0) > MAX_BUFFERED_REPLY_BYTES:
+            return
+
+        # One byte over the limit, so that a reply of exactly that size is read to its end.
+        self._reply = BytesIO(self.read(MAX_BUFFERED_REPLY_BYTES + 1))
+        if response.isclosed():
+            self._idle_since = time.time()
+
     def read(self, sz):
+        data = self._reply.read(sz)
+        if data:
+            return data
+
+        # The parser needs more than was buffered: the reply is large or was cut short.
+        self._idle_since = None
         try:
             return super().read(sz)
         except TimeoutError as e:
