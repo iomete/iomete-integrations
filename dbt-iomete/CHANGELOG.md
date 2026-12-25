@@ -1,4 +1,4 @@
-## Unreleased
+## dbt-iomete 1.12.1 (Dec 25, 2026)
 - Added support for Python 3.13 and 3.14. Python 3.10 to 3.12 remain supported.
 - Fixed incremental models and snapshots that could lose data when dbt failed to read an existing table's details at the start of a run, for example after a dropped connection. dbt then treated the table as missing and rebuilt it from scratch. dbt now reads a table's details only when a model needs them, and if that read fails, the model fails with the error instead of rebuilding the table. `dbt docs generate` leaves out the columns of a table it cannot read, with a warning.
 - Reduced the load dbt puts on the compute at the start of every run. Before running anything, dbt opened a separate Spark session for every table in every schema of the project, which could overload the Spark driver on schemas with many tables. It now reads only the table names, so runs on large projects also start sooner.
