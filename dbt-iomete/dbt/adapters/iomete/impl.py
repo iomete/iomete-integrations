@@ -1,7 +1,8 @@
+import os
 import re
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Union, Iterable, Type
+from typing import Optional, List, Dict, Any, Union, Iterable, Mapping, Set, Type
 import agate
 from dbt.adapters.contracts.connection import AdapterResponse
 from dbt.adapters.contracts.relation import RelationType
@@ -94,6 +95,7 @@ class SparkAdapter(SQLAdapter):
     AdapterSpecificConfigs = SparkConfig
 
     _spark_major_version: Optional[int] = None
+    _spark_case_sensitive: Optional[bool] = None
 
     @classmethod
     def date_function(cls) -> str:
@@ -190,15 +192,18 @@ class SparkAdapter(SQLAdapter):
                 return data_type.strip().lower() if data_type else None
         return None
 
+    def _read_from_session(self, name: str, sql: str) -> Optional[str]:
+        try:
+            _, table = self.execute(sql, fetch=True)
+        except Exception as e:
+            raise DbtRuntimeError(f"Could not read {name} with `{sql}`: {e}") from e
+
+        return str(table.rows[0][-1]) if table.rows else None
+
     @available.parse(lambda *a, **k: 0)
     def spark_major_version(self) -> int:
         if self._spark_major_version is None:
-            try:
-                _, table = self.execute("select version()", fetch=True)
-            except Exception as e:
-                raise DbtRuntimeError(f"Could not read the Spark version with `select version()`: {e}") from e
-
-            version = str(table.rows[0][0]) if table.rows else None
+            version = self._read_from_session("the Spark version", "select version()")
             match = re.match(r"(\d+)\.", version or "")
 
             if not match:
@@ -207,6 +212,94 @@ class SparkAdapter(SQLAdapter):
             self._spark_major_version = int(match.group(1))
 
         return self._spark_major_version
+
+    def spark_case_sensitive(self) -> bool:
+        if self._spark_case_sensitive is None:
+            value = self._read_from_session(
+                "`spark.sql.caseSensitive`", "set spark.sql.caseSensitive"
+            )
+
+            if value is None or value.lower() not in ("true", "false"):
+                raise DbtRuntimeError(f"Could not parse the value of `spark.sql.caseSensitive`: {value!r}")
+
+            self._spark_case_sensitive = value.lower() == "true"
+
+        return self._spark_case_sensitive
+
+    @available.parse_none
+    def match_column(self, name: str, column_names: Iterable[str]) -> Optional[str]:
+        """Match `name` to one of `column_names`, following `spark.sql.caseSensitive`."""
+        if name in column_names:
+            return name
+
+        case_only_match = next(
+            (column for column in column_names if column.lower() == name.lower()), None
+        )
+
+        # Checked last, so that dbt queries the setting only when names differ by case
+        if case_only_match is None or self.spark_case_sensitive():
+            return None
+
+        return case_only_match
+
+    @available
+    def get_top_level_column(self, sql_name: str) -> str:
+        """Return the column that a name in Spark SQL refers to, for example a`b for `a``b`.field."""
+        match = re.match(r"`((?:[^`]|``)+)`|([^.`]+)", sql_name)
+
+        if match is None:
+            return sql_name
+
+        return match.group(2) or match.group(1).replace("``", "`")
+
+    def pre_model_hook(self, config: Mapping[str, Any]) -> None:
+        node = getattr(config, "model", None)
+        is_seed = getattr(node, "resource_type", None) == "seed"
+
+        # `dbt clone` calls this hook too, but never loads the CSV
+        if is_seed and node.config.column_types and self.config.args.which != "clone":
+            # dbt-core looks up only the CSV's own spelling when it loads the values
+            header = self._read_seed_header(node) or set()
+            node.config.column_types = self.match_column_types(node.config.column_types, header)
+
+    @available.parse(lambda *a, **k: {})
+    def match_column_types(
+        self, column_types: Dict[str, Any], csv_columns: Iterable[str]
+    ) -> Dict[str, Any]:
+        keys: Dict[str, str] = {}
+
+        for key in column_types:
+            column = self.match_column(key, csv_columns) or key
+
+            if column != key and column in column_types:
+                column = key
+
+            if column in keys:
+                raise DbtRuntimeError(
+                    f"The seed has two column_types keys for the CSV column '{column}': "
+                    f"'{keys[column]}' and '{key}'. Keep only one of them."
+                )
+            keys[column] = key
+
+        return {column: column_types[key] for column, key in keys.items()}
+
+    def _read_seed_header(self, seed: Any) -> Optional[Set[str]]:
+        from dbt.context.providers import ProviderContext
+
+        # Must find the same file as ProviderContext.load_agate_table
+        package_path = (
+            os.path.join(self.config.packages_install_path, seed.package_name)
+            if seed.package_name != self.config.project_name
+            else "."
+        )
+        path = os.path.join(
+            self.config.project_root, package_path, seed.original_file_path
+        )
+
+        if not os.path.exists(path):
+            path = os.path.join(seed.root_path, seed.original_file_path)
+
+        return ProviderContext._read_csv_header(path, seed.config.delimiter)
 
     def get_relation(
             self, database: str, schema: str, identifier: str
@@ -226,6 +319,20 @@ class SparkAdapter(SQLAdapter):
         )
         columns = self.parse_describe_extended(relation, rows)
         return columns
+
+    def get_missing_columns(self, from_relation: Relation, to_relation: Relation) -> List[SparkColumn]:
+        to_names = [column.name for column in self.get_columns_in_relation(to_relation)]
+
+        return [column for column in self.get_columns_in_relation(from_relation)
+                if self.match_column(column.name, to_names) is None]
+
+    def assert_valid_snapshot_target_given_strategy(
+            self, relation: Relation, column_names: Dict[str, str], strategy: Dict[str, Any]
+    ) -> None:
+        # The base class lowercases the table's names, but not this configured one
+        column_names = {key: name.lower() if key == "dbt_is_deleted" else name for key, name in column_names.items()}
+
+        super().assert_valid_snapshot_target_given_strategy(relation, column_names, strategy)
 
     def _get_columns_of_temp_table(self, relation: Relation) -> List[SparkColumn]:
         try:

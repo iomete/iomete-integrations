@@ -208,11 +208,61 @@ table's partitioning, sort order or identifier fields use. That run fails after 
 changes and new columns are applied, and every re-run fails the same way. Keep the column in
 the model, or first remove it from the table's partitioning, sort order or identifier fields.
 
-With `ignore`, `append_new_columns` and `sync_all_columns`, column names match regardless of
-case, as they do in Spark by default, so a model that renames `id` to `ID` keeps writing to
-`id`. Incremental models do not support `spark.sql.caseSensitive` set to `true`: a column
-renamed only by case then fails the run, and with `delete+insert` only after the delete has
-run.
+Changing only the case of a column name does not count as a rename by default. See
+[Column name case](#column-name-case).
+
+### Column name case
+
+By default, `amount` and `AMOUNT` are the same column, just as they are in Spark. If you change
+only the case of a column name in a model or snapshot, the existing column keeps its data and
+keeps receiving values.
+
+If you need them to be two different columns, set `spark.sql.caseSensitive` to `true` in your
+profile:
+
+```yaml
+      server_side_parameters:
+        spark.sql.caseSensitive: "true"
+```
+
+dbt then treats a change of case like any other rename. For example, when the table has `amount`
+and your model now returns `AMOUNT`:
+
+| Setting | What happens |
+| --- | --- |
+| `on_schema_change: ignore` or `fail` | The run fails and the table stays as it is. |
+| `on_schema_change: append_new_columns` | `AMOUNT` is added. `amount` stays, with `NULL` for new rows. |
+| `on_schema_change: sync_all_columns` | `AMOUNT` is added, and `amount` is dropped with its data. |
+| Snapshots | `AMOUNT` is added. `amount` stays, with `NULL` for new rows. |
+
+With `true`, also write the names in `check_cols`, `merge_update_columns` and a seed's
+`column_types` in their exact case. `merge_exclude_columns` always ignores case.
+
+#### Before you change this setting
+
+Make sure every model returns its columns in the same case as its table. dbt does not warn you
+about a difference, and after you switch to `true` the next run can:
+
+- drop a column and its data, if the model uses `sync_all_columns`
+- add duplicate rows, if the column is the `unique_key`
+- write rows to a different partition, if the column is a partition column
+
+Before you switch back to `false`, check for tables that have both `amount` and `AMOUNT`. Spark
+cannot tell them apart anymore, so queries on either name fail.
+
+#### Good to know
+
+- Set the value in your profile, not in a hook. dbt reads it only once per command.
+- dbt applies the setting to column names only. Spark also uses it to look up temporary views
+  and some tables, so write the names of tables, views and schemas in their exact case too.
+- Changing the case of a field inside a struct always counts as a type change.
+- dbt unit tests always ignore case, and dbt packages may not follow the setting.
+
+### Column descriptions
+
+With `persist_docs` on for columns, dbt skips the description of a column that the table does not
+have and shows a warning. It does not check the fields inside a struct, so a description of a
+field that does not exist still fails the run, after the data is written.
 
 ### Snapshots
 
@@ -247,5 +297,19 @@ alter table my_schema.my_snapshot set tblproperties (
   'write.metadata.previous-versions-max' = '100'
 )
 ```
+
+#### Add or remove a snapshot column
+
+When you remove a column from the snapshot query, the table keeps the column and its history, and
+new rows get `NULL` in it. If `check_cols` lists the column, remove it there too, or the run fails.
+
+When you add a column that a `check` snapshot compares, every row gets a new version. If the
+snapshot also sets `updated_at` and its values have not changed since the last run, that run can
+fail.
+
+#### Change `hard_deletes`
+
+If you switch from `new_record` to another value, keep any custom `dbt_is_deleted` name in
+`snapshot_meta_column_names`. Without it, dbt can miss deletions if you switch back later.
 
 For more information, consult [the docs](https://iomete.com/resources/integrations/dbt/getting-started-with-iomete-dbt).

@@ -1,5 +1,6 @@
 import multiprocessing
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import agate
@@ -80,6 +81,56 @@ class TestSparkAdapter(unittest.TestCase):
 
                 with self.assertRaisesRegex(DbtRuntimeError, 'Could not parse the Spark version'):
                     self._spark_major_version(lambda sql, fetch: (None, table))
+
+    def _match_columns(self, names, column_names, execute=None):
+        set_invocation_context({})
+        adapter = SparkAdapter(self._get_target_http(self.project_cfg), multiprocessing.get_context("spawn"))
+        with mock.patch.object(adapter, 'execute', side_effect=execute) as executed:
+            return [adapter.match_column(name, column_names) for name in names], executed.call_count
+
+    def test_match_column_without_a_case_only_difference_sends_no_query(self):
+        self.assertEqual(self._match_columns(['id', 'AMOUNT', 'other'], ['id', 'amount', 'AMOUNT']),
+                         (['id', 'AMOUNT', None], 0))
+
+    def test_match_column_reads_the_case_setting_once(self):
+        for value, matches in [('false', ['id', 'amount']), ('true', [None, None]), ('TRUE', [None, None])]:
+            with self.subTest(value=value):
+                table = agate.Table([['spark.sql.caseSensitive', value]], ['key', 'value'],
+                                    [agate.Text(), agate.Text()])
+
+                self.assertEqual(self._match_columns(['ID', 'Amount'], ['id', 'amount'],
+                                                     lambda sql, fetch: (None, table)),
+                                 (matches, 1))
+
+    def test_match_column_fails_when_the_case_setting_cannot_be_read(self):
+        def execute(sql, fetch):
+            raise DbtRuntimeError('connection refused')
+
+        with self.assertRaisesRegex(DbtRuntimeError,
+                                    '(?s)Could not read `spark.sql.caseSensitive`.*connection refused'):
+            self._match_columns(['ID'], ['id'], execute)
+
+    def test_match_column_fails_when_the_case_setting_is_not_a_boolean(self):
+        for rows in [[['spark.sql.caseSensitive', '<undefined>']], [['spark.sql.caseSensitive', None]], []]:
+            with self.subTest(rows=rows):
+                table = agate.Table(rows, ['key', 'value'], [agate.Text(), agate.Text()])
+
+                with self.assertRaisesRegex(DbtRuntimeError, 'Could not parse the value of `spark.sql.caseSensitive`'):
+                    self._match_columns(['ID'], ['id'], lambda sql, fetch: (None, table))
+
+    def test_pre_model_hook_leaves_other_nodes_and_clones_alone(self):
+        adapter = SparkAdapter(self._get_target_http(self.project_cfg), multiprocessing.get_context("spawn"))
+
+        for command, resource_type in [('build', 'model'), ('build', 'snapshot'), ('build', 'test'), ('clone', 'seed')]:
+            with self.subTest(command=command, resource_type=resource_type), \
+                    mock.patch.object(adapter.config.args, 'which', command), \
+                    mock.patch.object(adapter, '_read_seed_header') as read_seed_header:
+                node = SimpleNamespace(resource_type=resource_type, config=SimpleNamespace(column_types={'ID': 'int'}))
+
+                adapter.pre_model_hook(SimpleNamespace(model=node))
+
+                read_seed_header.assert_not_called()
+                self.assertEqual(node.config.column_types, {'ID': 'int'})
 
     def test_get_adapter_run_info_names_the_iomete_package(self):
         from dbt.adapters.iomete.__version__ import version

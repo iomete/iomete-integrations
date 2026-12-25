@@ -1,12 +1,12 @@
 {% macro get_insert_sql(source_relation, target_relation, insert_clause) %}
 
     {%- set dest_columns = adapter.get_columns_in_relation(target_relation) | map(attribute='quoted') | list -%}
-    {%- set source_columns = adapter.get_columns_in_relation(source_relation) | map(attribute='quoted') | map('lower') | list -%}
+    {%- set source_columns = adapter.get_columns_in_relation(source_relation) | map(attribute='quoted') | list -%}
     {%- do dbt_iomete_validate_no_removed_columns(target_relation, dest_columns, source_columns) -%}
 
     {%- set select_columns = [] -%}
     {%- for col in dest_columns -%}
-        {%- do select_columns.append(col if col | lower in source_columns else 'NULL AS ' ~ col) -%}
+        {%- do select_columns.append(col if adapter.match_column(col, source_columns) else 'NULL AS ' ~ col) -%}
     {%- endfor %}
 
     {{ insert_clause }} {{ target_relation }} ({{ dest_columns | join(', ') }})
@@ -49,7 +49,7 @@
 
 {% macro iomete__get_merge_sql(target, source, unique_key, dest_columns, incremental_predicates) %}
   {%- set predicates = [] if incremental_predicates is none else [] + incremental_predicates -%}
-  {%- set source_columns = adapter.get_columns_in_relation(source) | map(attribute='quoted') | map('lower') | list -%}
+  {%- set source_columns = adapter.get_columns_in_relation(source) | map(attribute='quoted') | list -%}
   {%- set dest_columns = adapter.get_columns_in_relation(target) -%}
   {%- do dbt_iomete_validate_no_removed_columns(target, dest_columns | map(attribute='quoted') | list, source_columns) -%}
   {%- set merge_update_columns = config.get('merge_update_columns') -%}
@@ -57,15 +57,17 @@
   {%- set all_update_columns = get_merge_update_columns(merge_update_columns, merge_exclude_columns, dest_columns) -%}
 
   {%- set update_columns = [] -%}
+  {%- set lower_source_columns = source_columns | map('lower') | list -%}
   {%- for column_name in all_update_columns -%}
-    {% if column_name | lower in source_columns %}
+    {#-- keep a merge_update_columns name in the wrong case, so that Spark fails the run instead of dbt skipping the column --#}
+    {% if column_name | lower in lower_source_columns and (merge_update_columns or adapter.match_column(column_name, source_columns)) %}
       {% do update_columns.append(column_name) %}
     {% endif %}
   {%- endfor -%}
 
   {%- set insert_columns = [] -%}
   {%- for col in dest_columns -%}
-    {% if col.quoted | lower in source_columns %}
+    {% if adapter.match_column(col.quoted, source_columns) %}
       {% do insert_columns.append(col.quoted) %}
     {% endif %}
   {%- endfor -%}
@@ -94,12 +96,13 @@
       using {{ source }} as DBT_INTERNAL_SOURCE
       on {{ predicates | join(' and ') }}
 
+      {% if update_columns -%}
       when matched then update set
-        {% if update_columns -%}{%- for column_name in update_columns %}
+        {%- for column_name in update_columns %}
             {{ column_name }} = DBT_INTERNAL_SOURCE.{{ column_name }}
             {%- if not loop.last %}, {%- endif %}
         {%- endfor %}
-        {%- else %} * {% endif %}
+      {%- endif %}
 
       when not matched then insert
         {% if insert_columns -%}

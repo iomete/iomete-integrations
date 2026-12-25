@@ -4,6 +4,9 @@
 
 
 {% macro iomete__reset_csv_table(model, full_refresh, old_relation, agate_table) %}
+    {#-- fail on conflicting keys before the table is dropped --#}
+    {% do adapter.match_column_types(model['config'].get('column_types', {}), agate_table.column_names) %}
+
     {% if old_relation %}
         {{ adapter.drop_relation(old_relation) }}
     {% endif %}
@@ -15,7 +18,7 @@
 {% macro iomete__load_csv_rows(model, agate_table) %}
 
   {% set batch_size = get_batch_size() %}
-  {% set column_override = model['config'].get('column_types', {}) %}
+  {% set column_override = adapter.match_column_types(model['config'].get('column_types', {}), agate_table.column_names) %}
 
   {% set statements = [] %}
 
@@ -52,7 +55,7 @@
 
 
 {% macro iomete__create_csv_table(model, agate_table) %}
-  {%- set column_override = model['config'].get('column_types', {}) -%}
+  {%- set column_override = adapter.match_column_types(model['config'].get('column_types', {}), agate_table.column_names) -%}
   {%- set quote_seed_column = model['config'].get('quote_columns', None) -%}
 
   {% set sql %}
