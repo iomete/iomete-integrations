@@ -23,9 +23,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        uses: iomete/.github/actions/setup-java@main
         with:
-          distribution: temurin
           java-version: '21'
 
       - name: Set up Python
