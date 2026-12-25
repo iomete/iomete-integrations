@@ -250,7 +250,8 @@ cannot tell them apart anymore, so queries on either name fail.
 #### Good to know
 
 - Set the value in your profile, not in a hook. dbt reads it only once per command.
-- The setting applies to column names only, not to table, view or schema names.
+- dbt applies the setting to column names only. Spark also uses it to look up temporary views
+  and some tables, so write the names of tables, views and schemas in their exact case too.
 - Changing the case of a field inside a struct always counts as a type change.
 - dbt unit tests always ignore case, and dbt packages may not follow the setting.
 
