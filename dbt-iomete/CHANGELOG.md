@@ -29,6 +29,8 @@
 - Fixed seeds ignoring a `column_types` name that differed from the CSV header only by case, so a value such as `00123` could load as `123`. The next `dbt seed` may change that column's type. If two names match the same column, the seed now fails.
 - Fixed runs failing after the data was written when the YAML describes a column that the table does not have. dbt now skips the description and shows a warning.
 - dbt-iomete now requires `dbt-adapters` 1.25.0 or later. This version also stops `sync_all_columns` from dropping every column when dbt cannot read the model's columns.
+- dbt runs are faster, especially when dbt runs far from the lakehouse. dbt now keeps its connection to the lakehouse open between requests instead of opening a new one each time.
+- Fixed a statement that could still be sent to the lakehouse after you pressed Ctrl+C in a `--single-threaded` run.
 
 ## dbt-iomete 1.12.0 (Nov 5, 2026)
 - Upgraded `dbt-core` from 1.8 to 1.12 (1.12.6). dbt-iomete now requires `dbt-adapters>=1.24.5` and `dbt-common>=1.37.5`.

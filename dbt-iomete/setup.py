@@ -81,7 +81,8 @@ setup(
         "sqlparams>=3.0.0",
         "py-hive-iomete>=2.1.3",
         "sentry-sdk==2.78.0",
-        "iomete-sdk==3.2.0"
+        "iomete-sdk==3.2.0",
+        "urllib3>=1.26.11,<3",
     ],
     zip_safe=False,
     classifiers=[
