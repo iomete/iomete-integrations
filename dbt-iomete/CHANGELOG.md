@@ -22,7 +22,7 @@
 - Fixed an empty error message when the connection to the lakehouse was lost while a query ran, for example when the driver restarted or ran out of memory. The error now names the lakehouse and the cause.
 - Column names now follow the Spark setting `spark.sql.caseSensitive`. By default, `amount` and `AMOUNT` are the same column. With `true`, they are two different columns. Read the README before you change this setting on an existing project.
 - Fixed `merge` overwriting every column when `merge_update_columns` or `merge_exclude_columns` left no column to update. Existing rows now stay as they are.
-- Fixed snapshots adding a new version of every row on every run when a `check_cols` name differed from the table's column only by case. Versions that were already added by mistake stay in the table; delete them manually if you need to.
+- Fixed snapshots adding a new version of every row on every run when a `check_cols` name differed from the table's column only by case. Versions that were already added by mistake stay in the table. Review them before you delete any, because the newest one may be the row's current version.
 - Fixed snapshots failing after you rename a column only by case or remove it from the query. A renamed column keeps receiving values. A removed column stays in the table, with `NULL` for new rows.
 - Fixed snapshots with `hard_deletes: new_record` failing from the second run when a custom `dbt_is_deleted` name contained a capital letter.
 - Fixed snapshots failing after you change `hard_deletes` from `new_record` to another value. If you use a custom `dbt_is_deleted` name, keep it in the config.
