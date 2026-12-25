@@ -186,6 +186,9 @@ To keep the column and write `NULL` to it for new rows, set `append_new_columns`
 ) }}
 ```
 
+Rows that `insert_overwrite` or `delete+insert` replaces also lose their old value in that
+column. If you need those values, keep returning the column from the model.
+
 Use `sync_all_columns` to drop the column from the table instead, or run the model with
 `--full-refresh` to rebuild the table.
 
@@ -309,4 +312,4 @@ fail.
 If you switch from `new_record` to another value, keep any custom `dbt_is_deleted` name in
 `snapshot_meta_column_names`. Without it, dbt can miss deletions if you switch back later.
 
-For more information, consult [the docs](https://iomete.com/docs/guides/dbt/getting-started-with-iomete-dbt).
+For more information, consult [the docs](https://iomete.com/resources/integrations/dbt/getting-started-with-iomete-dbt).
