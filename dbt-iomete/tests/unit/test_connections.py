@@ -1,8 +1,12 @@
 import base64
 import errno
+import http.client
 import multiprocessing
 import os
 import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -15,6 +19,7 @@ from TCLIService import TCLIService, ttypes
 from thrift.protocol.TBinaryProtocol import TBinaryProtocol
 from thrift.Thrift import TMessageType
 from thrift.transport.TTransport import TMemoryBuffer
+from urllib3.util import wait_for_read
 from dbt_common.dataclass_schema import ValidationError
 from dbt_common.exceptions import DbtRuntimeError
 
@@ -52,6 +57,14 @@ CANCEL_REPLY = _thrift_reply(
     'CancelOperation', TCLIService.CancelOperation_result(success=ttypes.TCancelOperationResp(status=SUCCESS)))
 OPERATION_HANDLE = ttypes.TOperationHandle(
     operationId=HANDLE_ID, operationType=ttypes.TOperationType.EXECUTE_STATEMENT, hasResultSet=True)
+EXECUTE_REPLY = _thrift_reply('ExecuteStatement', TCLIService.ExecuteStatement_result(
+    success=ttypes.TExecuteStatementResp(status=SUCCESS, operationHandle=OPERATION_HANDLE)))
+POLL_REPLY = _thrift_reply('GetOperationStatus', TCLIService.GetOperationStatus_result(
+    success=ttypes.TGetOperationStatusResp(status=SUCCESS, operationState=ttypes.TOperationState.FINISHED_STATE)))
+CLOSE_OPERATION_REPLY = _thrift_reply(
+    'CloseOperation', TCLIService.CloseOperation_result(success=ttypes.TCloseOperationResp(status=SUCCESS)))
+CLOSE_SESSION_REPLY = _thrift_reply(
+    'CloseSession', TCLIService.CloseSession_result(success=ttypes.TCloseSessionResp(status=SUCCESS)))
 
 
 def _credentials(**overrides):
@@ -144,6 +157,87 @@ def _http_server(test, status, body=b'error page'):
     return server.server_port, requests
 
 
+def _chunked(body, headers=b''):
+    chunks = [body[i:i + 65536] for i in range(0, len(body), 65536)]
+    return (
+        b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n' + headers + b'\r\n'
+        + b''.join(b'%x\r\n%s\r\n' % (len(chunk), chunk) for chunk in chunks) + b'0\r\n\r\n'
+    )
+
+
+def _with_length(body):
+    return b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s' % (len(body), body)
+
+
+def _server_tls_context():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory() as directory:
+        cert, key = os.path.join(directory, 'cert.pem'), os.path.join(directory, 'key.pem')
+        subprocess.run(
+            ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
+             '-keyout', key, '-out', cert],
+            check=True, capture_output=True,
+        )
+        context.load_cert_chain(cert, key)
+    return context
+
+
+def _keep_alive_server(test, *replies, tls=False):
+    """Sends the replies in order and repeats the last one. A reply is raw bytes, or a function of the handler."""
+    connections = []
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def setup(self):
+            super().setup()
+            connections.append(self)
+
+        def do_POST(self):
+            self.request_body = self.rfile.read(int(self.headers['Content-Length']))
+            requests.append((connections.index(self) + 1, self.request_body))
+            reply = replies[min(len(requests), len(replies)) - 1]
+            if callable(reply):
+                reply(self)
+            else:
+                self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    if tls:
+        server.socket = _server_tls_context().wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+        thread.join(1)
+
+    test.addCleanup(stop)
+    return f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}/x", requests
+
+
+def _then_close(reply):
+    def send(handler):
+        handler.wfile.write(reply)
+        handler.close_connection = True
+
+    return send
+
+
+def _cancel_reply(size):
+    def reply(padding):
+        status = ttypes.TStatus(statusCode=ttypes.TStatusCode.SUCCESS_STATUS, errorMessage='x' * padding)
+        return _thrift_reply(
+            'CancelOperation', TCLIService.CancelOperation_result(success=ttypes.TCancelOperationResp(status=status)))
+
+    return reply(size - len(reply(0)))
+
+
 class TestSparkCredentials(unittest.TestCase):
 
     def test_timeouts_default(self):
@@ -224,6 +318,267 @@ class TestIometeHttpClient(unittest.TestCase):
         with self.assertRaises(EOFError):
             wrapper.fetchall()
         self.assertEqual(transport._timeout_name, 'request_timeout')
+
+
+class TestConnectionReuse(unittest.TestCase):
+
+    def _client(self, *replies, tls=False):
+        url, requests = _keep_alive_server(self, *replies, tls=tls)
+        transport = _transport(self, url, request_timeout=30, fetch_timeout=0.2)
+        return transport, TCLIService.Client(TBinaryProtocol(transport)), requests
+
+    def _cancel(self, client):
+        return client.CancelOperation(ttypes.TCancelOperationReq(operationHandle=OPERATION_HANDLE)).status
+
+    def _execute(self, client, statement):
+        request = ttypes.TExecuteStatementReq(
+            sessionHandle=ttypes.TSessionHandle(sessionId=HANDLE_ID), statement=statement, queryTimeout=1)
+        return client.ExecuteStatement(request)
+
+    def _connections(self, requests):
+        return [connection for connection, _ in requests]
+
+    def _wait_for_requests(self, requests, count):
+        deadline = time.monotonic() + 30
+        while len(requests) < count:
+            self.assertLess(time.monotonic(), deadline, f'the server received {len(requests)} of {count} requests')
+            time.sleep(0.001)
+
+    def _fail_second_request(self, transport, client, requests, error):
+        if error is TimeoutError:
+            transport.use_timeout('fetch_timeout')
+        with self.assertRaises(error):
+            self._cancel(client)
+        transport.use_timeout('request_timeout')
+        self._wait_for_requests(requests, 2)
+
+    def _assert_one_message_each(self, requests):
+        for _, body in requests:
+            self.assertEqual(body.count(b'\x80\x01\x00\x01'), 1, body)
+
+    def test_a_session_uses_one_connection_from_open_to_close(self):
+        replies = {
+            b'OpenSession': OPEN_SESSION_REPLY,
+            b'ExecuteStatement': EXECUTE_REPLY,
+            b'GetOperationStatus': POLL_REPLY,
+            b'CloseOperation': CLOSE_OPERATION_REPLY,
+            b'CloseSession': CLOSE_SESSION_REPLY,
+        }
+
+        def reply(handler):
+            handler.wfile.write(_chunked(next(r for name, r in replies.items() if name in handler.request_body)))
+
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                url, requests = _keep_alive_server(self, reply, tls=tls)
+                creds = _credentials(port=int(url.split(':')[2].split('/')[0]), https=tls)
+                connection = mock.Mock(state='init', credentials=creds)
+                SparkConnectionManager.open(connection)
+                for statement in ('select 1', 'select 2'):
+                    connection.handle.cursor()
+                    connection.handle.execute(statement)
+                connection.handle.close()
+
+                self.assertIn(b'CloseSession', requests[-1][1])
+                self.assertEqual(self._connections(requests), [1] * 9)
+                self.assertFalse(connection.handle._transport.isOpen())
+
+    def test_replies_with_a_content_length_reuse_the_connection(self):
+        _, client, requests = self._client(_with_length(CANCEL_REPLY))
+        self._cancel(client)
+        self._cancel(client)
+        self.assertEqual(self._connections(requests), [1, 1])
+
+    def test_the_current_timeout_applies_to_an_open_connection(self):
+        def reply(handler):
+            timeouts.append(transport._THttpClient__http.sock.gettimeout())
+            handler.wfile.write(_chunked(CANCEL_REPLY))
+
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                timeouts = []
+                url, requests = _keep_alive_server(self, reply, tls=tls)
+                transport = _transport(self, url, request_timeout=30, fetch_timeout=60)
+                client = TCLIService.Client(TBinaryProtocol(transport))
+                for name in ('request_timeout', 'fetch_timeout', 'request_timeout'):
+                    transport.use_timeout(name)
+                    self._cancel(client)
+
+                self.assertEqual(timeouts, [30, 60, 30])
+                self.assertEqual(self._connections(requests), [1, 1, 1])
+
+    def test_an_idle_connection_is_replaced_after_25_seconds(self):
+        now = time.time()
+        cases = [
+            ('just within the limit', 24.9, [1, 1]),
+            ('over the limit', 25.1, [1, 2]),
+            ('laptop slept', 8 * 3600, [1, 2]),
+            ('clock moved backwards', -1, [1, 2]),
+        ]
+        for name, elapsed, connections in cases:
+            with self.subTest(name):
+                _, client, requests = self._client(_chunked(CANCEL_REPLY))
+                with mock.patch('dbt.adapters.iomete.connections.time.time', return_value=now) as clock:
+                    self._cancel(client)
+                    clock.return_value = now + elapsed
+                    self._cancel(client)
+                self.assertEqual(self._connections(requests), connections)
+
+    def test_a_connection_closed_by_the_server_is_replaced_before_sending(self):
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                transport, client, requests = self._client(
+                    _then_close(_chunked(CANCEL_REPLY)), _chunked(CANCEL_REPLY), tls=tls)
+                self._cancel(client)
+                self.assertTrue(wait_for_read(transport._THttpClient__http.sock, timeout=30))
+
+                self._cancel(client)
+                self._cancel(client)
+                self.assertEqual(self._connections(requests), [1, 2, 2])
+
+    def test_a_connection_close_header_is_honoured(self):
+        _, client, requests = self._client(
+            _then_close(_chunked(CANCEL_REPLY, b'Connection: close\r\n')), _chunked(CANCEL_REPLY))
+        for _ in range(3):
+            self._cancel(client)
+        self.assertEqual(self._connections(requests), [1, 2, 2])
+
+    def test_a_dropped_request_is_sent_once(self):
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                _, client, requests = self._client(
+                    _chunked(CANCEL_REPLY), _then_close(b''), _chunked(CANCEL_REPLY), tls=tls)
+                self._cancel(client)
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    self._execute(client, 'insert into t values (1)')
+                self._cancel(client)
+
+                self.assertEqual(self._connections(requests), [1, 1, 2])
+                self.assertEqual([b'insert into t' in body for _, body in requests], [False, True, False])
+
+    def test_a_failed_request_is_followed_by_a_new_connection(self):
+        cases = [
+            ('timeout', lambda handler: None, TimeoutError),
+            ('HTTP error', b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nbad', HttpStatusError),
+            ('chunked reply without its end', _then_close(_chunked(CANCEL_REPLY)[:-5]), http.client.IncompleteRead),
+            ('short reply', _then_close(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc'), EOFError),
+            ('short Thrift message in a complete reply', _chunked(CANCEL_REPLY[:-1]), EOFError),
+            ('extra bytes after the Thrift message', _chunked(CANCEL_REPLY + b'x'), None),
+        ]
+        for name, reply, error in cases:
+            with self.subTest(name):
+                transport, client, requests = self._client(_chunked(CANCEL_REPLY), reply, _chunked(CANCEL_REPLY))
+                self._cancel(client)
+                if error:
+                    self._fail_second_request(transport, client, requests, error)
+                else:
+                    self._cancel(client)
+                self._cancel(client)
+                self._cancel(client)
+                self.assertEqual(self._connections(requests), [1, 1, 2, 2])
+                self._assert_one_message_each(requests)
+
+    def test_a_request_interrupted_before_it_is_sent_is_never_sent(self):
+        interrupts = [
+            ('while the request is written', TBinaryProtocol, 'writeI64'),
+            ('before the request is flushed', IometeHttpClient, 'flush'),
+            ('before the HTTP headers are sent', http.client.HTTPConnection, 'endheaders'),
+        ]
+        for name, target, method in interrupts:
+            with self.subTest(name):
+                _, client, requests = self._client(_chunked(CANCEL_REPLY))
+                self._cancel(client)
+                with mock.patch.object(target, method, side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._execute(client, 'insert into t values (1)')
+                for _ in range(2):
+                    self._cancel(client)
+
+                self.assertEqual(self._connections(requests), [1, 2, 2])
+                self._assert_one_message_each(requests)
+                self.assertFalse([body for _, body in requests if b'insert' in body])
+
+    def test_a_request_interrupted_after_it_is_sent_is_followed_by_a_new_connection(self):
+        interrupts = [
+            ('while waiting for the reply', http.client.HTTPConnection, 'getresponse'),
+            ('while reading the reply', http.client.HTTPResponse, 'read'),
+            ('while parsing the reply', ttypes.TStatus, 'read'),
+        ]
+        for name, target, method in interrupts:
+            with self.subTest(name):
+                _, client, requests = self._client(_chunked(CANCEL_REPLY))
+                self._cancel(client)
+
+                def interrupt(*args):
+                    self._wait_for_requests(requests, 2)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(target, method, side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._cancel(client)
+                for _ in range(2):
+                    self._cancel(client)
+                self.assertEqual(self._connections(requests), [1, 1, 2, 2])
+                self._assert_one_message_each(requests)
+
+    def test_a_network_drop_reported_by_the_os_is_followed_by_a_new_connection(self):
+        for target, method in ((http.client.HTTPConnection, 'getresponse'), (http.client.HTTPResponse, 'read')):
+            with self.subTest(method):
+                _, client, requests = self._client(_chunked(CANCEL_REPLY))
+                self._cancel(client)
+                os_timeout = OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+
+                def drop(*args):
+                    self._wait_for_requests(requests, 2)
+                    raise os_timeout
+
+                with mock.patch.object(target, method, side_effect=drop):
+                    with self.assertRaises(TimeoutError) as ctx:
+                        self._cancel(client)
+                self.assertIs(ctx.exception, os_timeout)
+                for _ in range(2):
+                    self._cancel(client)
+                self.assertEqual(self._connections(requests), [1, 1, 2, 2])
+
+    def test_replies_up_to_1_mib_reuse_the_connection(self):
+        mib = 1024 * 1024
+        for size, connections in ((mib - 1, [1, 1, 1]), (mib, [1, 1, 1]), (mib + 1, [1, 2, 2]), (3 * mib, [1, 2, 2])):
+            body = _cancel_reply(size)
+            self.assertEqual(len(body), size)
+            for framing in (_chunked, _with_length):
+                with self.subTest(size=size, framing=framing.__name__):
+                    _, client, requests = self._client(framing(body), _chunked(CANCEL_REPLY))
+                    self.assertEqual(self._cancel(client).errorMessage, 'x' * (size - len(_cancel_reply(0))))
+                    self._cancel(client)
+                    self._cancel(client)
+                    self.assertEqual(self._connections(requests), connections)
+
+    def test_a_large_reply_that_fails_midway_is_followed_by_a_new_connection(self):
+        body = _chunked(_cancel_reply(3 * 1024 * 1024))
+        half = body[:len(body) // 2]
+        cases = [
+            ('server closes', _then_close(half), (EOFError, http.client.IncompleteRead)),
+            ('server stops sending', half, TimeoutError),
+        ]
+        for name, reply, error in cases:
+            with self.subTest(name):
+                transport, client, requests = self._client(_chunked(CANCEL_REPLY), reply, _chunked(CANCEL_REPLY))
+                self._cancel(client)
+                self._fail_second_request(transport, client, requests, error)
+                self._cancel(client)
+                self._cancel(client)
+                self.assertEqual(self._connections(requests), [1, 1, 2, 2])
+
+    def test_cancel_does_not_touch_the_connection_of_the_running_query(self):
+        transport, client, requests = self._client(_chunked(CANCEL_REPLY))
+        wrapper = PyhiveConnectionWrapper(mock.Mock(), transport)
+        wrapper.cursor()
+        wrapper._cursor._operationHandle = OPERATION_HANDLE
+
+        self._cancel(client)
+        wrapper.cancel()
+        self._cancel(client)
+        self.assertEqual(self._connections(requests), [1, 2, 1])
 
 
 class TestPyhiveConnectionWrapperCleanup(unittest.TestCase):
