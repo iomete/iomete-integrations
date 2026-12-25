@@ -76,7 +76,7 @@ setup(
     install_requires=[
         "protobuf==6.33.6",
         "dbt-core~={}".format(dbt_core_version),
-        "dbt-adapters>=1.24.5,<2.0",
+        "dbt-adapters>=1.25.0,<2.0",
         "dbt-common>=1.37.5,<2.0",
         "sqlparams>=3.0.0",
         "py-hive-iomete>=2.1.3",

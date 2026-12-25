@@ -222,12 +222,33 @@
   {% endif %}
 {% endmacro %}
 
+{% macro iomete_get_existing_doc_columns(relation, column_dict) %}
+  {% set table_columns = adapter.get_columns_in_relation(relation) | map(attribute='name') | list %}
+  {% set existing_columns = [] %}
+  {% set missing_columns = [] %}
+  {% for column_name in column_dict %}
+    {#-- without `quote`, users write Spark SQL here, such as `line total` in backticks or address.city --#}
+    {% set name = column_name if column_dict[column_name]['quote'] else adapter.get_top_level_column(column_name) %}
+    {% if adapter.match_column(name, table_columns) %}
+      {% do existing_columns.append(column_name) %}
+    {% else %}
+      {% do missing_columns.append(column_name) %}
+    {% endif %}
+  {% endfor %}
+
+  {% if missing_columns %}
+    {% do exceptions.warn("In relation " ~ relation ~ ": The following columns are specified in the schema but are not present in the database: " ~ missing_columns | join(", ")) %}
+  {% endif %}
+
+  {{ return(existing_columns) }}
+{% endmacro %}
+
 {% macro iomete__alter_column_comment(relation, column_dict) %}
   {%- set raw_file_format = config.get('file_format', default='iceberg') -%}
   {% set is_iceberg_file_format = raw_file_format == 'iceberg' %}
 
   {% if is_iceberg_file_format %}
-    {% for column_name in column_dict %}
+    {% for column_name in iomete_get_existing_doc_columns(relation, column_dict) %}
       {% set comment = column_dict[column_name]['description'] %}
       {% set escaped_comment = comment | replace('\'', '\\\'') %}
       {% set comment_query %}

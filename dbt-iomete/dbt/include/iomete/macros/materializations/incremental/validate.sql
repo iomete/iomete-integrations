@@ -47,9 +47,8 @@
 {% macro dbt_iomete_validate_no_removed_columns(target_relation, dest_columns, source_columns) %}
   {%- set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') -%}
   {% if on_schema_change == 'ignore' %}
-    {%- set source_names = source_columns | map('lower') | list -%}
     {%- set missing_columns = [] -%}
-    {%- for column in dest_columns if column | lower not in source_names -%}
+    {%- for column in dest_columns if not adapter.match_column(column, source_columns) -%}
       {%- do missing_columns.append(column | replace('`', '')) -%}
     {%- endfor -%}
 
